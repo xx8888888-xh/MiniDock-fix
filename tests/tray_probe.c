@@ -153,36 +153,33 @@ int main(int argc, char **argv) {
     }
     HWND st = FindWindowW(L"Shell_TrayWnd", NULL);
     BOOL visibleBefore = st && IsWindowVisible(st);
-    printf("taskbar=%p visible=%d flyout=%d
-", (void *)st, (int)visibleBefore, (int)FlyoutOpen());
+    printf("taskbar=%p visible=%d flyout=%d\n", (void *)st, (int)visibleBefore, (int)FlyoutOpen());
     DumpTrayWindows("initial");
 
     if (showTaskbar && st && !visibleBefore) {
-        printf("-- revealing the taskbar (what the old code did permanently) --
-");
+        printf("-- revealing the taskbar (what the old code did permanently) --\n");
         ShowWindow(st, SW_SHOWNA);
         Sleep(600);
-        printf("  visible now=%d
-", (int)IsWindowVisible(st));
+        printf("  visible now=%d\n", (int)IsWindowVisible(st));
     }
     DumpUiaButtons(st, "taskbar");
     DumpClassicToolbar();
 
     if (clickChevron) {
-        printf("-- clicking the last classic toolbar item --
-");
+        printf("-- clicking the last classic toolbar item --\n");
         HWND tn = FindWindowExW(st, NULL, L"TrayNotifyWnd", NULL);
         HWND sp = tn ? FindWindowExW(tn, NULL, L"SysPager", NULL) : NULL;
         HWND tb = sp ? FindWindowExW(sp, NULL, L"ToolbarWindow32", NULL) : NULL;
         DWORD_PTR cnt = 0;
         if (tb && SendMessageTimeoutW(tb, TB_BUTTONCOUNT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &cnt) && cnt > 0) {
-            RECT r; DWORD_PTR got = 0;
+            RECT r;
+            DWORD_PTR got = 0;
             if (SendMessageTimeoutW(tb, TB_GETITEMRECT, cnt - 1, (LPARAM)&r, SMTO_ABORTIFHUNG | SMTO_BLOCK, 300, &got) && got) {
                 POINT p = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
                 ClientToScreen(tb, &p);
-                printf("  chevron screen point=(%ld,%ld)
-", p.x, p.y);
-                POINT old; GetCursorPos(&old);
+                printf("  chevron screen point=(%ld,%ld)\n", p.x, p.y);
+                POINT old;
+                GetCursorPos(&old);
                 SetCursorPos(p.x, p.y);
                 Sleep(60);
                 mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
@@ -191,23 +188,22 @@ int main(int argc, char **argv) {
                 Sleep(60);
                 SetCursorPos(old.x, old.y);
                 Sleep(500);
-            } else printf("  TB_GETITEMRECT unusable (transport=%d)
-", (int)got);
+            } else {
+                printf("  TB_GETITEMRECT unusable (result=%d)\n", (int)got);
+            }
         }
-        printf("  after chevron click: flyout=%d
-", (int)FlyoutOpen());
+        printf("  after chevron click: flyout=%d\n", (int)FlyoutOpen());
     } else {
-        printf("-- Win+B / Enter --
-");
+        printf("-- Win+B / Enter --\n");
         TryWinB();
-        printf("  after Win+B+Enter: flyout=%d
-", (int)FlyoutOpen());
+        printf("  after Win+B+Enter: flyout=%d\n", (int)FlyoutOpen());
         DumpTrayWindows("after Win+B");
     }
 
     DumpTrayWindows("after");
     if (FlyoutOpen()) {
-        INPUT e[2]; ZeroMemory(e, sizeof e);
+        INPUT e[2];
+        ZeroMemory(e, sizeof e);
         e[0].type = INPUT_KEYBOARD; e[0].ki.wVk = VK_ESCAPE;
         e[1].type = INPUT_KEYBOARD; e[1].ki.wVk = VK_ESCAPE; e[1].ki.dwFlags = KEYEVENTF_KEYUP;
         SendInput(2, e, sizeof(INPUT));
@@ -215,8 +211,7 @@ int main(int argc, char **argv) {
     }
     if (showTaskbar && st && !visibleBefore) {
         ShowWindow(st, SW_HIDE);
-        printf("  taskbar hidden again: visible=%d
-", (int)IsWindowVisible(st));
+        printf("  taskbar hidden again: visible=%d\n", (int)IsWindowVisible(st));
     }
     return 0;
 }
