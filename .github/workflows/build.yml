@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -30,9 +33,25 @@ jobs:
         shell: cmd
         run: MiniDock-source\build.bat
 
+      - name: Checksum
+        shell: cmd
+        run: certutil -hashfile MiniDock-source\MiniDock.exe SHA256
+
       - name: Upload MiniDock.exe
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: MiniDock-exe
           path: MiniDock-source/MiniDock.exe
           if-no-files-found: error
+
+      # Artifact storage on this account is quota-limited, so the runnable binary
+      # is published as a release asset instead.
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.7.4-trayfix
+          name: MiniDock 1.7.4 (system tray fix)
+          body: |
+            Upstream 1.7.4 source with a fix for the dock/status-bar system-tray button.
+          files: MiniDock-source/MiniDock.exe
