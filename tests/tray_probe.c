@@ -20,6 +20,7 @@
 #include <shlwapi.h>
 #include <uiautomation.h>
 #include <stdio.h>
+#include <string.h>
 
 static BOOL FlyoutOpen(void) {
     static const WCHAR *cls[] = { L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow" };
@@ -145,7 +146,7 @@ static void TryWinB(void) {
 }
 
 int main(int argc, char **argv) {
-    BOOL clickChevron = argc > 1 && StrCmpIW(argv[1], L"--click") == 0;
+    BOOL clickChevron = argc > 1 && strcmp(argv[1], "--click") == 0;
     HWND st = FindWindowW(L"Shell_TrayWnd", NULL);
     printf("taskbar=%p visible=%d flyout=%d\n", (void *)st, st ? (int)IsWindowVisible(st) : -1, (int)FlyoutOpen());
     DumpTrayWindows("initial");
