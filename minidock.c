@@ -10618,12 +10618,21 @@ static BOOL TraySendKey(WORD vk) {
 #define TRAY_RESTORE_MS 15000   /* the revealed taskbar goes back after this long */
 #endif
 
-/* The taskbar was hidden by our own "permanently hide" setting: show it only for the gesture and
-   put it back about 15 s later, so MiniDock never leaves the user's taskbar changed. */
+/* While the tray panel is being opened (and for a moment after it), MiniDock must not hide the
+   taskbar it deliberately shows: the scan tick would otherwise hide it again mid-gesture, which is
+   why Win+B used to find nothing and the old code fell through to a blind click. */
+static DWORD g_trayPeekDeadline;
+static BOOL TrayPeekActive(void) {
+    return g_trayPeekDeadline && (LONG)(GetTickCount() - g_trayPeekDeadline) < 0;
+}
+
+/* The taskbar was hidden by our own "permanently hide" setting: show it only for the panel and put
+   it back about 15 s later, so MiniDock never leaves the user's taskbar changed. */
 static DWORD WINAPI TrayRestoreTaskbarWork(LPVOID p) {
     HWND st = (HWND)p;
     Sleep(TRAY_RESTORE_MS);
-    if (IsWindow(st)) ShowWindow(st, SW_HIDE);
+    g_trayPeekDeadline = 0;
+    if (IsWindow(st) && cfg.taskHide == 2) ShowWindow(st, SW_HIDE);
     return 0;
 }
 static volatile LONG g_trayOpenBusy;
@@ -10651,8 +10660,10 @@ static DWORD WINAPI TrayOpenWork(LPVOID p) {
     (void)p;
     HWND st = FindWindowW(L"Shell_TrayWnd", NULL);
     BOOL shownByUs = FALSE;
-    if (st && cfg.taskHide == 2 && !IsWindowVisible(st)) {
-        /* Win+B cannot reach a hidden taskbar; reveal it without stealing focus and put it back later. */
+    if (st && cfg.taskHide == 2) {
+        /* Win+B cannot reach a hidden taskbar; reveal it without stealing focus, tell the scan tick
+           to leave it alone, and put it back later. */
+        g_trayPeekDeadline = GetTickCount() + TRAY_RESTORE_MS;
         ShowWindow(st, SW_SHOWNA);
         shownByUs = TRUE;
         Sleep(120);
@@ -15816,7 +15827,7 @@ static void ApplyTaskbar(void) {
         SHAppBarMessage(ABM_WINDOWPOSCHANGED, &ab);
     }
     ApplyTaskbarEdge();   /* taskbar on top is applied through StuckRects3 + an Explorer restart */
-    BOOL show = cfg.taskHide != 2;
+    BOOL show = cfg.taskHide != 2 || TrayPeekActive();
     ApplyTaskbarWindow(t, show);
     ApplyTaskbarWindow(s, show);
     if (s) { APPBARDATA ab; ZeroMemory(&ab, sizeof ab); ab.cbSize = sizeof ab; ab.hWnd = s; SHAppBarMessage(ABM_WINDOWPOSCHANGED, &ab); }
@@ -16599,7 +16610,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     else if (!low && autoEco && bps.ACLineStatus == 1 && cfg.ecoMode) { autoEco = FALSE; cfg.ecoMode = 0; ApplySettings(); }
                 }
             }
-            if (cfg.taskHide == 2) {
+            if (cfg.taskHide == 2 && !TrayPeekActive()) {
                 HWND tb = FindWindowW(L"Shell_TrayWnd", NULL);
                 HWND st = FindWindowW(L"Shell_SecondaryTrayWnd", NULL);
                 BOOL show = FALSE;
