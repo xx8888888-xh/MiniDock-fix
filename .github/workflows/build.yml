@@ -36,7 +36,7 @@ jobs:
       - name: Build tray regression test
         shell: cmd
         run: >-
-          gcc -O1 -Wno-unused-function -o MiniDock-tray-test.exe tests\tray_open_test.c
+          gcc -O1 -Wno-unused-function -o MiniDock-tray-test.exe tests\tray_open_test.c modules\battery_health\battery_health.c
           -lgdiplus -lole32 -loleaut32 -lshell32 -lshlwapi -luser32 -lgdi32
           -lcomctl32 -lcomdlg32 -luuid -lwbemuuid -lurlmon -lversion -ldwmapi
           -ladvapi32 -lpsapi -luxtheme -liphlpapi -lwlanapi -lbthprops -limm32 -lwtsapi32
