@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
 
@@ -34,7 +34,7 @@ gcc -Oz -flto -ffunction-sections -fdata-sections -fno-ident ^
     -o MiniDock.exe minidock.c modules\battery_health\battery_health.c build_res.o ^
     -lgdiplus -lole32 -loleaut32 -lshell32 -lshlwapi -luser32 -lgdi32 ^
     -lcomctl32 -lcomdlg32 -luuid -lwbemuuid -lurlmon -lversion -ldwmapi -ladvapi32 ^
-    -lpsapi -luxtheme -liphlpapi -lwlanapi -limm32 -lwtsapi32 -lpowrprof -lmsimg32 ^
+    -lpsapi -luxtheme -liphlpapi -lwlanapi -lbthprops -limm32 -lwtsapi32 -lpowrprof -lmsimg32 ^
     -lwinmm -luiautomationcore
 if errorlevel 1 goto fail
 
