@@ -28,13 +28,24 @@ MIT) with a fix for the **system tray button** in the status bar / dock widget.
 `TrayOpen()` now only starts a worker thread (`TrayOpenWork`) with a re-entrancy guard, so the
 dock's message loop is never blocked and repeated clicks cannot stack gestures.
 
-* The flyout is opened through **UI Automation** (`UiaInvokeTrayButton`, already in the tree)
-  — no cursor move, no synthetic click.
-* Fallback is `SendInput` Win+B + Enter, with bounded waits and `TrayKeyUpAll()` on every exit
-  path; if UIPI refuses the stroke the Enter is never sent blindly.
-* The taskbar is only revealed when MiniDock itself hid it (`taskHide == 2`), without focus
-  stealing, and hidden again when the flyout closes.
-* No cross-process `SendMessage` at all.
+* The flyout is opened with keys only — `SendInput` Win+B, a bounded wait, then Enter, with one
+  retry. **Nothing is ever clicked**: the cursor is not moved and no mouse event is injected, so a
+  stale toolbar rect can no longer activate whatever sits under those pixels.
+* If UIPI refuses the stroke the Enter is never sent blindly, and `TrayKeyUpAll()` runs on every
+  exit path.
+* The taskbar is only revealed when MiniDock itself hid it (`taskHide == 2`) and, because it was
+  hidden on purpose, it is put back automatically about 15 s after the panel was opened
+  (`TRAY_RESTORE_MS`).
+* No cross-process `SendMessage` at all, and no UIA click.
+
+## Measured on the target machine (Windows 10 22H2, taskbar permanently hidden)
+
+* `Shell_TrayWnd` is hidden, so the old `SW_SHOW` left the taskbar visible for good;
+* UIA exposes no chevron button and only 16 taskbar buttons;
+* `SendMessage(ToolbarWindow32, TB_GETITEMRECT)` returns nothing cross-process (the old fallback
+  could not work and could write into Explorer's address space);
+* Win+B needs ~500 ms before Enter — the old 200 ms gap failed and fell through to the click.
+  With the longer, still bounded wait the flyout opens.
 
 ## Build and test
 
