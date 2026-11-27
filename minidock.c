@@ -10582,9 +10582,6 @@ static BOOL TrayFlyoutOpen(void) {
     }
     return FALSE;
 }
-/* the chevron that reveals the hidden icons, Win10 and Win11, zh and en */
-static const WCHAR *const g_trayChev[] = { L"显示隐藏的图标", L"Show hidden icons", L"Hidden icons", L"隐藏的图标" };
-
 /* Release every key this gesture may have pressed, on every exit path: a half-delivered Win+B used
    to leave the Windows key logically down and made the whole desktop behave as if Ctrl/Alt was held. */
 static void TrayKeyUpAll(void) {
@@ -10617,14 +10614,16 @@ static BOOL TraySendKey(WORD vk) {
     return SendInput(2, in, sizeof(INPUT)) == 2;
 }
 
-/* The taskbar was hidden by our own "permanently hide" setting: put it back once the flyout closes. */
+#ifndef TRAY_RESTORE_MS
+#define TRAY_RESTORE_MS 15000   /* the revealed taskbar goes back after this long */
+#endif
+
+/* The taskbar was hidden by our own "permanently hide" setting: show it only for the gesture and
+   put it back about 15 s later, so MiniDock never leaves the user's taskbar changed. */
 static DWORD WINAPI TrayRestoreTaskbarWork(LPVOID p) {
     HWND st = (HWND)p;
-    for (int i = 0; i < 300; i++) {   /* bounded: give up after 30 s and leave the taskbar visible */
-        Sleep(100);
-        if (!IsWindow(st)) return 0;
-        if (!TrayFlyoutOpen()) { ShowWindow(st, SW_HIDE); return 0; }
-    }
+    Sleep(TRAY_RESTORE_MS);
+    if (IsWindow(st)) ShowWindow(st, SW_HIDE);
     return 0;
 }
 static volatile LONG g_trayOpenBusy;
@@ -10633,38 +10632,37 @@ static volatile LONG g_trayOpenBusy;
    shell is busy: the old implementation ran on the UI thread, sent synchronous cross-process messages
    to the notification-area toolbar (no timeout, so a stalled Explorer froze the dock with it) and then
    slept 550 ms in the click handler. */
+/* Win+B focuses the notification area, Enter opens it. Nothing is ever clicked: the cursor is not
+   moved and no mouse event is injected, so no stray element can be activated. The shell needs a
+   moment between the two keys, which is exactly what the old 200 ms version got wrong. */
+static BOOL TrayOpenByKeys(void) {
+    for (int attempt = 0; attempt < 2 && !TrayFlyoutOpen(); attempt++) {
+        if (!TraySendWinB()) return FALSE;   /* UIPI refused the stroke: never send Enter blindly */
+        for (int i = 0; i < 25 && !TrayFlyoutOpen(); i++) Sleep(20);   /* up to 500 ms */
+        if (TrayFlyoutOpen()) break;
+        TraySendKey(VK_RETURN);
+        for (int i = 0; i < 50 && !TrayFlyoutOpen(); i++) Sleep(20);   /* up to 1 s */
+        if (!TrayFlyoutOpen()) Sleep(150);
+    }
+    return TrayFlyoutOpen();
+}
+
 static DWORD WINAPI TrayOpenWork(LPVOID p) {
     (void)p;
     HWND st = FindWindowW(L"Shell_TrayWnd", NULL);
     BOOL shownByUs = FALSE;
     if (st && cfg.taskHide == 2 && !IsWindowVisible(st)) {
-        /* Win+B cannot reach a hidden taskbar; reveal it without stealing focus and restore it below. */
+        /* Win+B cannot reach a hidden taskbar; reveal it without stealing focus and put it back later. */
         ShowWindow(st, SW_SHOWNA);
         shownByUs = TRUE;
-        Sleep(80);
+        Sleep(120);
     }
-    BOOL opened = FALSE;
-    /* Preferred: invoke the chevron through UI Automation. No cursor move, no synthetic click, so a
-       stale toolbar rect can never click whatever happens to sit under those pixels. */
-    UiaInvokeTrayButton(g_trayChev, (int)(sizeof g_trayChev / sizeof g_trayChev[0]));
-    for (int i = 0; i < 12 && !TrayFlyoutOpen(); i++) Sleep(40);
-    opened = TrayFlyoutOpen();
-    if (!opened && st && TraySendWinB()) {
-        for (int i = 0; i < 8 && !TrayFlyoutOpen(); i++) Sleep(40);
-        if (!TrayFlyoutOpen()) {
-            TraySendKey(VK_RETURN);
-            for (int i = 0; i < 6 && !TrayFlyoutOpen(); i++) Sleep(40);
-        }
-        opened = TrayFlyoutOpen();
-    }
+    BOOL opened = st && TrayOpenByKeys();
     TrayKeyUpAll();
     if (shownByUs && IsWindow(st)) {
-        if (opened) {
-            HANDLE t = CreateThread(NULL, 0, TrayRestoreTaskbarWork, (LPVOID)st, 0, NULL);
-            if (t) CloseHandle(t); else ShowWindow(st, SW_HIDE);
-        } else {
-            ShowWindow(st, SW_HIDE);
-        }
+        HANDLE t = CreateThread(NULL, 0, TrayRestoreTaskbarWork, (LPVOID)st, 0, NULL);
+        if (t) CloseHandle(t);
+        else if (!opened) ShowWindow(st, SW_HIDE);   /* no watchdog: do not leave the taskbar changed */
     }
     InterlockedExchange(&g_trayOpenBusy, 0);
     return 0;
