@@ -17,6 +17,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <commctrl.h>
+#include <shlwapi.h>
 #include <uiautomation.h>
 #include <stdio.h>
 
