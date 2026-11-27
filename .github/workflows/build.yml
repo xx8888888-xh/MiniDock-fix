@@ -1,0 +1,38 @@
+name: Build MiniDock
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+          path-type: inherit
+
+      - name: Show toolchain
+        shell: cmd
+        run: |
+          where gcc
+          where windres
+          gcc --version
+
+      - name: Build
+        shell: cmd
+        run: MiniDock-source\build.bat
+
+      - name: Upload MiniDock.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniDock-exe
+          path: MiniDock-source/MiniDock.exe
+          if-no-files-found: error
