@@ -46,7 +46,7 @@ jobs:
         shell: cmd
         run: >-
           gcc -O1 -o MiniDock-tray-probe.exe tests\tray_probe.c
-          -lole32 -loleaut32 -luser32 -lgdi32 -lshell32 -lcomctl32 -luiautomationcore
+          -lole32 -loleaut32 -luser32 -lgdi32 -lshell32 -lcomctl32 -lshlwapi -luiautomationcore -luuid
 
       - name: Checksums
         shell: cmd
