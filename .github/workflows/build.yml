@@ -48,11 +48,35 @@ jobs:
           gcc -O1 -o MiniDock-tray-probe.exe tests\tray_probe.c
           -lole32 -loleaut32 -luser32 -lgdi32 -lshell32 -lcomctl32 -lshlwapi -luiautomationcore -luuid
 
+      - name: Install UPX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          curl.exe -fsSL -o upx.zip https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-win64.zip
+          if ($LASTEXITCODE -ne 0) { throw "upx download failed" }
+          Expand-Archive -Path upx.zip -DestinationPath upx-dist -Force
+          $exe = Get-ChildItem -Path upx-dist -Recurse -Filter upx.exe | Select-Object -First 1
+          if (-not $exe) { throw "upx.exe not found in archive" }
+          Copy-Item $exe.FullName -Destination upx.exe
+          .\upx.exe --version
+
+      - name: Compress with UPX
+        shell: cmd
+        run: |
+          upx --best --lzma --no-progress MiniDock.exe
+          if errorlevel 1 exit /b 1
+          upx --best --lzma --no-progress MiniDock-tray-test.exe
+          if errorlevel 1 exit /b 1
+          upx --best --lzma --no-progress MiniDock-tray-probe.exe
+          if errorlevel 1 exit /b 1
+          for %%I in (MiniDock.exe MiniDock-tray-test.exe MiniDock-tray-probe.exe) do @echo [OK] %%I %%~zI bytes
+
       - name: Checksums
         shell: cmd
         run: |
           certutil -hashfile MiniDock.exe SHA256
           certutil -hashfile MiniDock-tray-test.exe SHA256
+          certutil -hashfile MiniDock-tray-probe.exe SHA256
 
       - uses: actions/upload-artifact@v4
         continue-on-error: true
@@ -82,6 +106,8 @@ jobs:
             - It opens the flyout through UI Automation first, falls back to Win+B, and
               always releases the keys it presses.
             - MiniDock-tray-test.exe exercises the real path on a live desktop.
+
+            Binaries are packed with UPX (--best --lzma).
           files: |
             MiniDock.exe
             MiniDock-tray-test.exe
