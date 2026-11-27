@@ -1,0 +1,7 @@
+MiniDock 2.6.6 source - requested widget fixes
+
+1. Added an independent "Dock 小组件紧凑间距" slider (25%-100%) on the widgets settings page. It affects only spacing around/between Dock widgets, not app icon spacing, the top status bar, or expanded widget panels. A 3-DPI-scaled-pixel minimum gap is retained to prevent adjacent widget hit areas/icons from overlapping.
+2. The power popup now uses distinct action glyphs: power for shutdown, circular arrow for restart, and padlock for lock. Action behavior and confirmation flow are unchanged.
+3. Dock widgets can be dragged to reorder when displayed as separate/merged widgets. For left/right docks, the 1x1 widget hub opens a draggable widget list. Order is saved in the [Widgets] Order INI section and survives normal settings saves and profile reloads.
+
+Build with the included build.bat on Windows using x86_64 MinGW-w64 (gcc + windres).

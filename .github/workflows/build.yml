@@ -29,29 +29,53 @@ jobs:
           where windres
           gcc --version
 
-      - name: Build
+      - name: Build MiniDock.exe
         shell: cmd
-        run: MiniDock-source\build.bat
+        run: build.bat
 
-      - name: Checksum
+      - name: Build tray regression test
         shell: cmd
-        run: certutil -hashfile MiniDock-source\MiniDock.exe SHA256
+        run: >-
+          gcc -O1 -Wno-unused-function -o MiniDock-tray-test.exe tests\tray_open_test.c
+          -lgdiplus -lole32 -loleaut32 -lshell32 -lshlwapi -luser32 -lgdi32
+          -lcomctl32 -lcomdlg32 -luuid -lwbemuuid -lurlmon -lversion -ldwmapi
+          -ladvapi32 -lpsapi -luxtheme -liphlpapi -lwlanapi -limm32 -lwtsapi32
+          -lpowrprof -lmsimg32 -lwinmm -luiautomationcore
 
-      - name: Upload MiniDock.exe
-        uses: actions/upload-artifact@v4
+      - name: Checksums
+        shell: cmd
+        run: |
+          certutil -hashfile MiniDock.exe SHA256
+          certutil -hashfile MiniDock-tray-test.exe SHA256
+
+      - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: MiniDock-exe
-          path: MiniDock-source/MiniDock.exe
+          name: MiniDock-binaries
+          path: |
+            MiniDock.exe
+            MiniDock-tray-test.exe
           if-no-files-found: error
 
-      # Artifact storage on this account is quota-limited, so the runnable binary
-      # is published as a release asset instead.
-      - name: Publish release asset
+      # Artifact storage on this account is quota-limited, so the runnable binaries
+      # are published as release assets instead.
+      - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.7.4-trayfix
-          name: MiniDock 1.7.4 (system tray fix)
+          tag_name: v2.7.5-trayfix
+          name: MiniDock 2.7.5 (system tray fix)
           body: |
-            Upstream 1.7.4 source with a fix for the dock/status-bar system-tray button.
-          files: MiniDock-source/MiniDock.exe
+            MiniDock 2.7.5 source with a fix for the dock / status-bar system-tray button.
+
+            - TrayOpen() no longer blocks the dock UI thread on cross-process SendMessage
+              to the notification-area toolbar (that call has no timeout, so a busy
+              Explorer froze the dock and the desktop with it).
+            - It no longer forces the taskbar visible with SW_SHOW.
+            - It no longer teleports the cursor and injects a click at the classic
+              Toolbar32 chevron.
+            - It opens the flyout through UI Automation first, falls back to Win+B, and
+              always releases the keys it presses.
+            - MiniDock-tray-test.exe exercises the real path on a live desktop.
+          files: |
+            MiniDock.exe
+            MiniDock-tray-test.exe

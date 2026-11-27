@@ -1,4 +1,4 @@
-﻿/*  MiniDock 1.1 - tiny macOS-style dock for Windows (x64).  Made by Wangcy
+/*  MiniDock 2.0.x - tiny macOS-style dock for Windows (x64).  Made by Wangcy
  *  Pure Win32 + GDI+ flat API; portable; config stored next to the exe.
  */
 #define UNICODE
@@ -12,31 +12,40 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <bluetoothapis.h>
 #include <shlwapi.h>
 #include <commctrl.h>
 #include <commoncontrols.h>
 #include <commdlg.h>
 #include <urlmon.h>
-#include <winhttp.h>
 #include <oleidl.h>
 #include <dwmapi.h>
+#include <uxtheme.h>   /* MARGINS for DwmExtendFrameIntoClientArea (Mica) */
 #include <math.h>
 #include <wchar.h>
 #include <psapi.h>
 #include <iphlpapi.h>
+#include <wlanapi.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <ntddvdeo.h>
 #include <iptypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
 #include <richedit.h>
 #include <tlhelp32.h>
 #include <wtsapi32.h>
 #include <propsys.h>
-#include <mmsystem.h>   /* timeBeginPeriod / timeEndPeriod for high-refresh animation pacing */
+#include <mmsystem.h>
+#define COBJMACROS
+#include <uiautomation.h>   /* timeBeginPeriod / timeEndPeriod for high-refresh animation pacing */
+#include "modules/battery_health/battery_health.h"
+#ifndef BI_ALPHABITFIELDS
+#define BI_ALPHABITFIELDS 6
+#endif
 
-#define APPVER L"1.7.4"
+#define APPVER L"2.7.5"
 
 /* ---------------- minimal GDI+ flat API ---------------- */
 typedef int GpStatus;
@@ -149,7 +158,7 @@ static const GUID MY_IID_IImageList = {0x46EB5926,0x582E,0x4017,{0x9F,0xDF,0xE8,
 #define CLS_BACK L"MiniDockBackdrop"
 #define T_NOTEICON 9
 
-enum { T_FILE = 0, T_FOLDER = 1, T_URL = 2, T_SEP = 3, T_GROUP = 4, T_TRASH = 5, T_NOTE = 6, T_WIN = 7, T_TRAY = 8 };
+enum { T_FILE = 0, T_FOLDER = 1, T_URL = 2, T_SEP = 3, T_GROUP = 4, T_TRASH = 5, T_NOTE = 6, T_WIN = 7 };   /* T_WIN: one open document window (separate display) */
 enum { E_BOTTOM = 0, E_TOP = 1, E_LEFT = 2, E_RIGHT = 3 };
 
 typedef struct Item {
@@ -165,6 +174,7 @@ typedef struct Item {
     GpBitmap *icon;
     GpBitmap *iconDark;
     float cur, slide, prevL;
+    float hov, prs, prsV;   /* hover-plate amount, press squash (a small spring) and its velocity */
     BOOL running, notify;
     HWND hwnd;
     DWORD snapTick;
@@ -183,39 +193,44 @@ typedef struct {
     int fanArc, fanGap, fanCut, groupFrost, groupPos, guardian, clickToggle;
     int sepGap, sepWidth, clockSec, clockWeek, dateFmt, clockOrder, clockBoldT, clockBoldD, browser, grpOpacity, grpBg, minStyle;
     int mnAuto, mnNotes, mnAdd, launchpad;
-    int wSide, wOrder, notifyW, fanBgL, fanBgD, fanFgL, fanFgD, pinMenu, multiMode, updChk, updLast, lpCols, lpRows, fanDrag, hideTaskbar, trayHide, ctrlCenter, ccEnergy, ccHotspot, resMon, toolW, wideMask, modeW, uiFrost, lpFrost, trayW, wMerge, statusBar, sbFrost, sbOpacity, sbColor, sbRadius, sbHeight, sbFollowSys, sbTopGap, sbMaxAvoid, sbFloat, sbSideGap, sbAutoHide, sbBattery, sepScale, menuFrost;
+    int wSide, wOrder, notifyW, fanBgL, fanBgD, fanFgL, fanFgD, pinMenu, multiMode, updChk, updPre, updLast, lpCols, lpRows, fanDrag, hideTaskbar, trayHide, ctrlCenter, ccEnergy, ccHotspot, resMon, toolW, wideMask, modeW, uiFrost, lpFrost, trayW, wMerge, statusBar, sbFrost, sbOpacity, sbColor, sbRadius, sbHeight, sbFollowSys, sbTopGap, sbMaxAvoid, sbFloat, sbSideGap, sbAutoHide, sbBattery, sepScale, menuFrost;
+    int lpSmall;       /* compact centered launchpad mode */
+    int lpHkMods, lpHkVk;   /* small launchpad hotkey (default Ctrl+Alt+Space) */
+    int lpRecent;      /* small launchpad: row of pinned + recently used apps */
+    int lpW, lpH;      /* remembered small launchpad size, in 96-dpi pixels (0 = default) */
+    int sbAnim, sbAnimMs, sbPress;   /* top bar: eased hover / press feedback, its duration */
+    int iconHover, iconPress, labelFade;   /* dock icons: hover plate, press squash, tooltip fade */
     int sbBorder;      /* draw the hairline frame around the top status bar */
     int grpFloat;      /* show the app groups in their own always-on-top strip (independent of the dock) */
     int hkMods, hkVk;  /* customisable summon hotkey */
     int gameGuard, gameAuto;   /* game mode: never reveal the dock over a game */
+    int fsNoPeek;            /* do not reveal the dock by edge-hover during browser/media fullscreen */
     int lpTabs;        /* launchpad: allow switching the tag tabs */
-    int lpOpacity;     /* launchpad background opacity, independent of window fade */
+        int lpOpacity;     /* launchpad background opacity, independent of window fade */
     int reflMode, reflGrad;    /* 0 = below the bar, 1 = inside the bar; 0 fade, 1 linear, 2 solid */
     int iconDarkMode, iconDarkFrom, iconDarkTo;   /* 0 off, 1 follow system, 2 by time */
     int mnTaskMgr;     /* show "Task Manager" in the right-click menus */
-    int powerW;        /* power widget: shut down / restart / lock */
+    int powerW, battW, imeW; /* power widget: shut down / restart / lock;  battery-health widget */
+    int widgetCompact; /* dock widget spacing scale: 25..100%; independent of app icon spacing */
     int taskHide;      /* 0 off, 1 auto-hide (hover shows), 2 hidden for good */
     int taskTop;       /* taskbar parked at the top edge */
+    int engOn;
+    int monFollow;     /* dock follows the monitor under the cursor */
+    int mirrorAll;     /* mirror the dock on every connected monitor */
+    int sbMonitor;     /* status bar monitor: 0 = same as dock, 1..n = monitor index + 1 */
     int taskTrans, taskAlpha;   /* taskbar transparency */
     int ecoMode;       /* master switch for the expensive effects (reflections stay independent) */
     int batEco, batLow;   /* low battery: switch eco mode on automatically */
-    int sbPopFrost, sbAutoOpaque, taskPeek, sbPopBlur, pvList;
+    int sbPopFrost, sbAutoOpaque, taskPeek, sbPopBlur, pvList, sbOnly;
     int frostHold, animSpeed, fanReverse; /* configurable backdrop refresh and fly animation timing */
     int logCollect; /* opt-in diagnostic log collection; no window titles or document paths */
     int cmMerge, cmSep, cmIcon, cmRename, cmCopy, cmDock; /* per-command visibility in Dock context menus */
 } Cfg;
 
 static Cfg cfg;
-#define MAXTRAYAPPS 16
-#define TRAY_SEP 10
-typedef struct {
-    WCHAR exe[MAX_PATH], cls[128], title[256], name[128];
-    HWND hwnd;
-    DWORD pid;
-    HANDLE process;
-} TrayApp;
-static TrayApp g_trayApps[MAXTRAYAPPS];
-static int g_ntrayApps;
+static Cfg g_defaultCfg; /* immutable baseline captured by DefaultCfg, before user INI values are loaded */
+static BOOL EcoActive(void) { return cfg.ecoMode != 0; }
+static BOOL MinAnimActive(void) { if (cfg.minStyle == 2) cfg.minStyle = 1; if (cfg.minStyle != 0 && cfg.minStyle != 1) cfg.minStyle = 0; return cfg.minAnim != 0 && !EcoActive(); }
 static float PopBlurOp(void);
 static Item items[MAXI];
 static int nItems;
@@ -292,6 +307,7 @@ static DWORD gFsEdgeTick; /* when the pointer started resting on the edge of a f
 static DWORD gSummonTick;   /* the global hotkey just summoned the dock: no auto-hide for a moment */
 static DWORD gLastNear;
 static BOOL gMenuOpen, gAnimOn, gMoved, gFsHidden, gLpOpen;
+static DWORD g_lastFrameTick; /* reset on every animation wake: no stale first-frame delta */
 static DWORD g_launchTick;
 static HWND g_lpWnd;
 static HWND g_lpEdit;   /* hidden edit behind the launchpad search field: real keyboard + IME input */
@@ -324,9 +340,15 @@ static RECT g_barRest;   /* the dock bar at its resting place, without the auto-
 /* ---------------- prototypes ---------------- */
 static void Kick(void);
 static BOOL RenderFrame(void);
+static int AnimInterval(void);
 static void DrawRes(GpGraphics *g, float x, float y, float w, float h);
 static void DrawPowerWidget(GpGraphics *g, float x, float y, float w, float h);
+static const WCHAR *o_cut2[2] = { L"复制（保留源文件）", L"剪切（移动）" };
+static void DrawBattWidget(GpGraphics *g, float x, float y, float w, float h);
+static const WCHAR *ImeLabel(void);
+static void ShowBattPopup(void);
 static void HkText(WCHAR *out, int n);
+static void HkTextOf(int mods, int vk, WCHAR *out, int n);
 static void DrawTool(GpGraphics *g, float x, float y, float w, float h);
 static void ShowTool(void);
 static void DrawMode(GpGraphics *g, float x, float y, float w, float h);
@@ -335,6 +357,7 @@ static void DrawTray(GpGraphics *g, float x, float y, float w, float h);
 static void TrayOpen(void);
 static void ShowCtrlCenter(void);
 static void CaptureHotkey(HWND owner);
+static void CaptureHotkeyEx(HWND owner, int which);   /* 0: dock hotkey, 1: small launchpad hotkey */
 static void EnsureHotkey(void);
 static void ShowPowerMenu(void);
 static void ShowResMon(void);
@@ -342,7 +365,12 @@ static void ScheduleSave(void);
 static void UpdateGeometry(void);
 static void ApplySettings(void);
 static void ShowSettings(int page);
+static void SettingsRedraw(void);
+static void SwitchPage(int page);
+static void BuildRows(void);
+static void SrchEngSave(void);
 static void LaunchItem(int i, BOOL force);
+static void ShowWebBrowserDialog(HWND parent, int idx);
 static void SaveNow(void);
 static void LoadItems(void);
 static void LoadConfig(void);
@@ -350,19 +378,23 @@ static void ReloadAllIcons(void);
 static void LoadItemIcon(Item *it);
 static void ClosePreview(void);
 static void ShowGroup(int idx);
+static ARGB CcAccent(void);
 static void ShowFan(int idx);
 static void ShowNote(void);
 static void ToggleWindowItem(int i);
-static void ToggleWindowIdx(HWND w, int idx);
 static void ShowLaunchpad(void);
+static void LpRecentTouch(const WCHAR *path, const WCHAR *name);
+static void LpRecentClear(void);
+static void SnapPurge(void);
 static void ShowCalendar(void);
 static void ShowNotifyList(void);
 static void SetMinHook(BOOL on);
 static BOOL ToggleApp(const struct Item *it);
 static void LaunchAsync(const Item *it);
 static void UpdateBackdrop(void);
+static void MirCreate(int idx, int x, int y, int w, int h);
+static void MirDestroyAll(void);
 static BOOL ShortcutDialog(HWND parent, Item *out);
-static HWND MakeBackdropWindow(void);
 static void PlaceBackdrop(HWND bk, HWND above, const RECT *rs, const int *rads, int n);
 #define WM_APP_TRASH (WM_APP + 5)
 #define T_DTLEAVE 10
@@ -370,6 +402,8 @@ static void PlaceBackdrop(HWND bk, HWND above, const RECT *rs, const int *rads, 
 #define T_FS 12
 #define T_FROST 14
 #define T_GEOM 15
+#define T_PRECAP 16
+#define T_PREFREE 17
 #define WM_APP_UPD (WM_APP + 9)
 #define WM_APP_SUMMON (WM_APP + 10)   /* another instance asked for the dock: show it, never toggle it away */
 #define WM_APP_MINANIM (WM_APP + 11)  /* run the minimise animation after the WinEvent callback returned */
@@ -380,20 +414,20 @@ static int FullscreenKind(void);
 static int ItemOfKey(DWORD key);
 static BOOL WebAppWindow(HWND h, const WCHAR *name);
 static HWND g_search;   /* settings search box */
+static int g_engSel;
+static RECT g_engRc[24];
+static int g_engRcN;
 static HWND g_sb;       /* top status bar window */
+static HWND g_mir[8]; static int g_nmir;   /* all-monitor mirror windows */
+static HWND g_sbmir[8];
+static int g_nmon;
 static BOOL BuildFromPidl(Item *it, LPCITEMIDLIST pidl);
 static LRESULT CALLBACK DockProc(HWND, UINT, WPARAM, LPARAM);
 static void SetPinMenu(BOOL on);
 static void StartUpdateCheck(BOOL autoMode);
-static void StartUpdateDownload(void);
-static BOOL ApplyUpdate(void);
 static void PinPath(const WCHAR *path);
-static void LoadTrayApps(void);
-static void ClearTrayApps(void);
-static BOOL SyncTrayApps(void);
-static WCHAR g_updText[220];
-static WCHAR g_updStage[MAX_PATH];   /* verified exe waiting to be swapped in */
-static BOOL g_updNew, g_updAuto, g_updReady;
+static WCHAR g_updText[220], g_updUrl[320];
+static BOOL g_updNew, g_updAuto;
 
 /* ---------------- helpers ---------------- */
 static int Sc(int v) { return MulDiv(v, g_dpi, 96); }
@@ -483,13 +517,14 @@ static const struct { const WCHAR *k; int *p; } g_tab[] = {
     { L"GrpOpacity", &cfg.grpOpacity }, { L"GrpBg", &cfg.grpBg }, { L"MinStyle", &cfg.minStyle }, { L"MnAuto", &cfg.mnAuto }, { L"MnNotes", &cfg.mnNotes },
     { L"MnAdd", &cfg.mnAdd }, { L"Launchpad", &cfg.launchpad },
     { L"WSide", &cfg.wSide }, { L"WOrder", &cfg.wOrder }, { L"NotifyW", &cfg.notifyW }, { L"FanBgL", &cfg.fanBgL }, { L"FanBgD", &cfg.fanBgD },
-    { L"FanFgL", &cfg.fanFgL }, { L"FanFgD", &cfg.fanFgD }, { L"PinMenu", &cfg.pinMenu }, { L"MultiMode", &cfg.multiMode }, { L"UpdChk", &cfg.updChk }, { L"UpdLast", &cfg.updLast }, { L"LpCols", &cfg.lpCols }, { L"LpRows", &cfg.lpRows }, { L"FanDrag", &cfg.fanDrag }, { L"TrayHide", &cfg.trayHide }, { L"CtrlCenter", &cfg.ctrlCenter }, { L"CcEnergy", &cfg.ccEnergy }, { L"CcHotspot", &cfg.ccHotspot }, { L"ResMon", &cfg.resMon }, { L"ToolW", &cfg.toolW }, { L"WideMask", &cfg.wideMask }, { L"ModeW", &cfg.modeW }, { L"UiFrost", &cfg.uiFrost }, { L"LpFrost", &cfg.lpFrost }, { L"TrayW", &cfg.trayW }, { L"WMerge", &cfg.wMerge }, { L"StatusBar", &cfg.statusBar }, { L"SbFrost", &cfg.sbFrost }, { L"SbOpacity", &cfg.sbOpacity }, { L"SbColor", &cfg.sbColor }, { L"SbRadius", &cfg.sbRadius }, { L"SbHeight", &cfg.sbHeight }, { L"SbFollowSys", &cfg.sbFollowSys }, { L"SbTopGap", &cfg.sbTopGap }, { L"SbMaxAvoid", &cfg.sbMaxAvoid }, { L"SbFloat", &cfg.sbFloat }, { L"SbSideGap", &cfg.sbSideGap }, { L"SbAutoHide", &cfg.sbAutoHide }, { L"SbBattery", &cfg.sbBattery }, { L"SepScale", &cfg.sepScale }, { L"MenuFrost", &cfg.menuFrost },
+    { L"FanFgL", &cfg.fanFgL }, { L"FanFgD", &cfg.fanFgD }, { L"PinMenu", &cfg.pinMenu }, { L"MultiMode", &cfg.multiMode }, { L"UpdChk", &cfg.updChk }, { L"UpdPre", &cfg.updPre }, { L"UpdLast", &cfg.updLast }, { L"LpCols", &cfg.lpCols }, { L"LpRows", &cfg.lpRows }, { L"FanDrag", &cfg.fanDrag }, { L"TrayHide", &cfg.trayHide }, { L"CtrlCenter", &cfg.ctrlCenter }, { L"CcEnergy", &cfg.ccEnergy }, { L"CcHotspot", &cfg.ccHotspot }, { L"ResMon", &cfg.resMon }, { L"ToolW", &cfg.toolW }, { L"WideMask", &cfg.wideMask }, { L"ModeW", &cfg.modeW }, { L"UiFrost", &cfg.uiFrost }, { L"LpFrost", &cfg.lpFrost }, { L"TrayW", &cfg.trayW }, { L"WMerge", &cfg.wMerge }, { L"StatusBar", &cfg.statusBar }, { L"SbOnly", &cfg.sbOnly }, { L"SbFrost", &cfg.sbFrost }, { L"SbOpacity", &cfg.sbOpacity }, { L"SbColor", &cfg.sbColor }, { L"SbRadius", &cfg.sbRadius }, { L"SbHeight", &cfg.sbHeight }, { L"SbFollowSys", &cfg.sbFollowSys }, { L"SbTopGap", &cfg.sbTopGap }, { L"SbMaxAvoid", &cfg.sbMaxAvoid }, { L"SbFloat", &cfg.sbFloat }, { L"SbSideGap", &cfg.sbSideGap }, { L"SbAutoHide", &cfg.sbAutoHide }, { L"SbBattery", &cfg.sbBattery }, { L"SepScale", &cfg.sepScale }, { L"MenuFrost", &cfg.menuFrost },
     { L"SbBorder", &cfg.sbBorder }, { L"GrpFloat", &cfg.grpFloat },
-    { L"HkMods", &cfg.hkMods }, { L"HkVk", &cfg.hkVk }, { L"GameGuard", &cfg.gameGuard }, { L"GameAuto", &cfg.gameAuto },
+    { L"HkMods", &cfg.hkMods }, { L"HkVk", &cfg.hkVk }, { L"GameGuard", &cfg.gameGuard }, { L"GameAuto", &cfg.gameAuto }, { L"FsNoPeek", &cfg.fsNoPeek },
     { L"CmMerge", &cfg.cmMerge }, { L"CmSep", &cfg.cmSep }, { L"CmIcon", &cfg.cmIcon }, { L"CmRename", &cfg.cmRename }, { L"CmCopy", &cfg.cmCopy }, { L"CmDock", &cfg.cmDock },
-    { L"LpTabs", &cfg.lpTabs }, { L"LpOpacity", &cfg.lpOpacity }, { L"ReflMode", &cfg.reflMode }, { L"ReflGrad", &cfg.reflGrad },
+    { L"LpTabs", &cfg.lpTabs }, { L"LpOpacity", &cfg.lpOpacity }, { L"LpSmall", &cfg.lpSmall }, { L"LpHkMods", &cfg.lpHkMods }, { L"LpHkVk", &cfg.lpHkVk }, { L"LpRecent", &cfg.lpRecent },
+    { L"LpW", &cfg.lpW }, { L"LpH", &cfg.lpH }, { L"IconHover", &cfg.iconHover }, { L"IconPress", &cfg.iconPress }, { L"LabelFade", &cfg.labelFade }, { L"SbAnim", &cfg.sbAnim }, { L"SbAnimMs", &cfg.sbAnimMs }, { L"SbPress", &cfg.sbPress }, { L"ReflMode", &cfg.reflMode }, { L"ReflGrad", &cfg.reflGrad },
     { L"IconDarkMode", &cfg.iconDarkMode }, { L"IconDarkFrom", &cfg.iconDarkFrom }, { L"IconDarkTo", &cfg.iconDarkTo },
-    { L"MnTaskMgr", &cfg.mnTaskMgr }, { L"PowerW", &cfg.powerW }, { L"TaskHide", &cfg.taskHide }, { L"TaskTop", &cfg.taskTop }, { L"TaskTrans", &cfg.taskTrans }, { L"TaskAlpha", &cfg.taskAlpha }, { L"EcoMode", &cfg.ecoMode }, { L"BatEco", &cfg.batEco }, { L"BatLow", &cfg.batLow }, { L"SbPopFrost", &cfg.sbPopFrost }, { L"SbPopBlur", &cfg.sbPopBlur }, { L"PvList", &cfg.pvList }, { L"SbAutoOpaque", &cfg.sbAutoOpaque }, { L"TaskPeek", &cfg.taskPeek },
+    { L"MnTaskMgr", &cfg.mnTaskMgr }, { L"PowerW", &cfg.powerW }, { L"BattW", &cfg.battW }, { L"ImeW", &cfg.imeW }, { L"WidgetCompact", &cfg.widgetCompact }, { L"TaskHide", &cfg.taskHide }, { L"TaskTop", &cfg.taskTop }, { L"EngOn", &cfg.engOn }, { L"MonFollow", &cfg.monFollow }, { L"MirrorAll", &cfg.mirrorAll }, { L"SbMonitor", &cfg.sbMonitor }, { L"TaskTrans", &cfg.taskTrans }, { L"TaskAlpha", &cfg.taskAlpha }, { L"EcoMode", &cfg.ecoMode }, { L"BatEco", &cfg.batEco }, { L"BatLow", &cfg.batLow }, { L"SbPopFrost", &cfg.sbPopFrost }, { L"SbPopBlur", &cfg.sbPopBlur }, { L"PvList", &cfg.pvList }, { L"SbAutoOpaque", &cfg.sbAutoOpaque }, { L"TaskPeek", &cfg.taskPeek },
     { L"FrostHold", &cfg.frostHold }, { L"AnimSpeed", &cfg.animSpeed }, { L"FanReverse", &cfg.fanReverse }, { L"LogCollect", &cfg.logCollect } };
 #define NTAB ((int)(sizeof g_tab / sizeof g_tab[0]))
 
@@ -506,7 +541,7 @@ static void DefaultCfg(void) {
     cfg.sepGap = Sc(4); cfg.sepWidth = 2; cfg.clockSec = 0; cfg.clockWeek = 1; cfg.dateFmt = 0; cfg.clockOrder = 0; cfg.clockBoldT = 1; cfg.clockBoldD = 0;
     cfg.browser = 0; cfg.grpOpacity = 94; cfg.grpBg = -1; cfg.minStyle = 0; cfg.mnAuto = 1; cfg.mnNotes = 1; cfg.mnAdd = 1;
     cfg.launchpad = 0; cfg.wSide = 0; cfg.wOrder = 0; cfg.notifyW = 0; cfg.fanBgL = -1; cfg.fanBgD = -1; cfg.fanFgL = -1; cfg.fanFgD = -1;
-    cfg.pinMenu = 0; cfg.multiMode = 0; cfg.updChk = 1; cfg.updLast = 0; cfg.lpCols = 7; cfg.lpRows = 4; cfg.fanDrag = 1;
+    cfg.pinMenu = 0; cfg.multiMode = 0; cfg.updChk = 1; cfg.updPre = 1; cfg.updLast = 0; cfg.lpCols = 7; cfg.lpRows = 4; cfg.fanDrag = 1;
     cfg.hideTaskbar = 0;   /* feature removed in 1.5.5-r5: the dock never claims a taskbar button anyway */
     cfg.trayHide = 0;
     cfg.ctrlCenter = 1;
@@ -520,21 +555,25 @@ static void DefaultCfg(void) {
     cfg.lpFrost = 1;
     cfg.trayW = 1;
     cfg.wMerge = 1;
-    cfg.statusBar = 0; cfg.sbBattery = 1; cfg.sbFrost = 1; cfg.sbOpacity = 88; cfg.sbColor = -1; cfg.sbRadius = 10; cfg.sbHeight = 32; cfg.sbFollowSys = 1; cfg.sbTopGap = 0;
+    cfg.statusBar = 0; cfg.sbOnly = 0; cfg.sbBattery = 1; cfg.sbFrost = 1; cfg.sbOpacity = 88; cfg.sbColor = -1; cfg.sbRadius = 10; cfg.sbHeight = 32; cfg.sbFollowSys = 1; cfg.sbTopGap = 0;
     cfg.sbMaxAvoid = 0; cfg.sbFloat = 0; cfg.sbSideGap = 12; cfg.sbAutoHide = 0;
-    cfg.sbBorder = 1; cfg.grpFloat = 0;
+    cfg.sbBorder = 1; cfg.grpFloat = 0; 
     cfg.hkMods = MOD_CONTROL | MOD_ALT; cfg.hkVk = 'D';
-    cfg.gameGuard = 0; cfg.gameAuto = 1; cfg.lpTabs = 1; cfg.lpOpacity = 88;
+    cfg.lpHkMods = MOD_CONTROL | MOD_ALT; cfg.lpHkVk = VK_SPACE; cfg.lpRecent = 1; cfg.lpW = 0; cfg.lpH = 0;
+    cfg.sbAnim = 1; cfg.sbAnimMs = 160; cfg.sbPress = 1; cfg.iconHover = 1; cfg.iconPress = 1; cfg.labelFade = 1;
+    cfg.gameGuard = 0; cfg.gameAuto = 1; cfg.fsNoPeek = 0; cfg.lpTabs = 1; cfg.lpOpacity = 88;
     cfg.cmMerge = cfg.cmSep = cfg.cmIcon = cfg.cmRename = cfg.cmCopy = cfg.cmDock = 1;
     cfg.reflMode = 0; cfg.reflGrad = 0;
     cfg.iconDarkMode = 0; cfg.iconDarkFrom = 19 * 60; cfg.iconDarkTo = 7 * 60;
     cfg.mnTaskMgr = 1;
-    cfg.powerW = 0;
-    cfg.taskHide = 0; cfg.taskTrans = 0; cfg.taskAlpha = 85; cfg.taskTop = 0;
+    cfg.widgetCompact = 100; cfg.powerW = 0; cfg.imeW = 0;
+    { SYSTEM_POWER_STATUS sp0; cfg.battW = (GetSystemPowerStatus(&sp0) && sp0.BatteryFlag != 128 && sp0.BatteryFlag != 255) ? 1 : 0; }   /* 有电池的设备默认显示电池小组件 */
+    cfg.taskHide = 0; cfg.taskTrans = 0; cfg.taskAlpha = 85; cfg.taskTop = 0; cfg.engOn = 1; cfg.monFollow = 0; cfg.mirrorAll = 0; cfg.sbMonitor = 0;
     cfg.ecoMode = 0;
     cfg.batEco = 1; cfg.batLow = 20;
     cfg.sbPopFrost = 1; cfg.sbPopBlur = 100; cfg.pvList = 1; cfg.sbAutoOpaque = 1; cfg.taskPeek = 1;
     cfg.frostHold = 5; cfg.animSpeed = 450; cfg.fanReverse = 0; cfg.logCollect = 0;
+    g_defaultCfg = cfg; /* capture factory defaults; LoadConfig applies the user profile afterwards */
 }
 
 static void EnsureIni(void) {
@@ -629,7 +668,8 @@ static void MapR(float u, float v, float w, float h, float *x, float *y, float *
     case E_TOP:   *x = u; *y = LH - v - h; *ww = w; *hh = h; break;
     case E_LEFT:  *x = LH - v - h; *y = u; *ww = h; *hh = w; break;
     case E_RIGHT: *x = v; *y = u; *ww = h; *hh = w; break;
-    default:      *x = u; *y = v; *ww = w; *hh = h; break;
+    default:
+      *x = u; *y = v; *ww = w; *hh = h; break;
     }
 }
 static void ToLogical(float px, float py, float *u, float *v) {
@@ -722,7 +762,6 @@ static void UpdateTheme(void) {
 /* ---------------- config ---------------- */
 static void LoadConfig(void) {
     DefaultCfg();
-    LoadTrayApps();
     if ((int)GetPrivateProfileIntW(L"Settings", L"BgMode", -1, g_ini) < 0) cfg.bgMode = GetPrivateProfileIntW(L"Settings", L"Frost", 1, g_ini) ? 2 : 0;
     for (int i = 0; i < NTAB; i++) *g_tab[i].p = (int)GetPrivateProfileIntW(L"Settings", g_tab[i].k, *g_tab[i].p, g_ini);
     if (cfg.bgMode < 0 || cfg.bgMode > 2) cfg.bgMode = 2;
@@ -782,36 +821,82 @@ static void SetupG(GpGraphics *g) {
     GdipSetPixelOffsetMode(g, 4);
     GdipSetTextRenderingHint(g, 4);
 }
+static void CanvasFree(Canvas *c);
 static BOOL CanvasNew(Canvas *c, int w, int h) {
     ZeroMemory(c, sizeof *c);
+    if (w <= 0 || h <= 0 || (SIZE_T)w * (SIZE_T)h > (SIZE_T)64 * 1024 * 1024 / 4) return FALSE;
     c->w = w; c->h2 = h;
     HDC s = GetDC(NULL);
+    if (!s) return FALSE;
     c->dc = CreateCompatibleDC(s);
     ReleaseDC(NULL, s);
+    if (!c->dc) goto fail;
     BITMAPINFO bi;
     ZeroMemory(&bi, sizeof bi);
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
     c->bm = CreateDIBSection(c->dc, &bi, DIB_RGB_COLORS, (void **)&c->bits, NULL, 0);
-    if (!c->bm) return FALSE;
+    if (!c->bm || !c->bits) goto fail;
     c->old = (HBITMAP)SelectObject(c->dc, c->bm);
-    GdipCreateBitmapFromScan0(w, h, w * 4, PXF_PARGB, c->bits, &c->surf);
-    GdipGetImageGraphicsContext(c->surf, &c->g);
+    if (!c->old || c->old == (HBITMAP)HGDI_ERROR) goto fail;
+    if (GdipCreateBitmapFromScan0(w, h, w * 4, PXF_PARGB, c->bits, &c->surf) != 0 || !c->surf) goto fail;
+    if (GdipGetImageGraphicsContext(c->surf, &c->g) != 0 || !c->g) goto fail;
     SetupG(c->g);
     return TRUE;
+fail:
+    CanvasFree(c);
+    return FALSE;
 }
 static void CanvasFree(Canvas *c) {
     if (c->g) GdipDeleteGraphics(c->g);
     if (c->surf) GdipDisposeImage(c->surf);
-    if (c->bm) { SelectObject(c->dc, c->old); DeleteObject(c->bm); }
+    if (c->bm) { if (c->dc && c->old && c->old != (HBITMAP)HGDI_ERROR) SelectObject(c->dc, c->old); DeleteObject(c->bm); }
     if (c->dc) DeleteDC(c->dc);
     ZeroMemory(c, sizeof *c);
+}
+typedef struct { HMONITOR m[8]; int n; } MonList;
+static BOOL CALLBACK MonListProc(HMONITOR m, HDC dc, LPRECT r, LPARAM l) {
+    MonList *ml = (MonList *)l;
+    if (ml->n < 8) ml->m[ml->n++] = m;
+    return TRUE;
 }
 static void CanvasPresentA(Canvas *c, HWND h, int x, int y, int alpha) {
     POINT pt = { x, y }, src = { 0, 0 };
     SIZE sz = { c->w, c->h2 };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)alpha, AC_SRC_ALPHA };
     UpdateLayeredWindow(h, NULL, &pt, &sz, c->dc, &src, 0, &bf, ULW_ALPHA);
+    if (h == g_sb && g_sb) {   /* 状态栏在“所有显示器”模式下同样镜像到其它屏幕 */
+        if ((cfg.mirrorAll || cfg.monitor >= g_nmon) && g_nmon > 1) {
+            MonList ml;
+            ZeroMemory(&ml, sizeof ml);
+            EnumDisplayMonitors(NULL, NULL, MonListProc, (LPARAM)&ml);
+            POINT sp2 = { x + 1, y + 1 };
+            MONITORINFO smi;
+            ZeroMemory(&smi, sizeof smi);
+            smi.cbSize = sizeof smi;
+            GetMonitorInfoW(MonitorFromPoint(sp2, MONITOR_DEFAULTTONEAREST), &smi);
+            for (int i = 0; i < ml.n; i++) {
+                MONITORINFO mi2;
+                ZeroMemory(&mi2, sizeof mi2);
+                mi2.cbSize = sizeof mi2;
+                if (!GetMonitorInfoW(ml.m[i], &mi2)) continue;
+                if (EqualRect(&mi2.rcMonitor, &smi.rcMonitor)) continue;
+                int mx = mi2.rcMonitor.left + (x - smi.rcMonitor.left);
+                int my = mi2.rcMonitor.top + (y - smi.rcMonitor.top);
+                if (!g_sbmir[i]) {
+                    MirCreate(i + 1, mx, my, c->w, c->h2);
+                    g_sbmir[i] = g_mir[i + 1];   /* 状态栏独立使用，避免与 Dock 镜像互相覆盖 */
+                    g_mir[i + 1] = NULL;
+                }
+                if (g_sbmir[i]) {
+                    SetWindowPos(g_sbmir[i], HWND_TOPMOST, mx, my, c->w, c->h2, SWP_NOACTIVATE);
+                    POINT mp = { mx, my };
+                    UpdateLayeredWindow(g_sbmir[i], NULL, &mp, &sz, c->dc, &src, 0, &bf, ULW_ALPHA);
+                    ShowWindow(g_sbmir[i], IsWindowVisible(h) ? SW_SHOWNA : SW_HIDE);
+                }
+            }
+        }
+    }
 }
 static void CanvasPresent(Canvas *c, HWND h, int x, int y) { CanvasPresentA(c, h, x, y, 255); }
 
@@ -857,33 +942,37 @@ static void DrawRoundRectPath(GpPath *p, float x, float y, float w, float h, flo
     GdipClosePathFigure(p);
 }
 static void FillRoundRect(GpGraphics *g, GpBrush *b, float x, float y, float w, float h, float r) {
-    GpPath *p;
-    GdipCreatePath(0, &p);
+    if (!g || !b || w <= 0.0f || h <= 0.0f) return;
+    GpPath *p = NULL;
+    if (GdipCreatePath(0, &p) != 0 || !p) return;
     DrawRoundRectPath(p, x, y, w, h, r);
     GdipFillPath(g, b, p);
     GdipDeletePath(p);
 }
 static void FillRR(GpGraphics *g, ARGB c, float x, float y, float w, float h, float r) {
-    GpBrush *b;
-    GdipCreateSolidFill(c, &b);
+    if (!g || w <= 0.0f || h <= 0.0f) return;
+    GpBrush *b = NULL;
+    if (GdipCreateSolidFill(c, &b) != 0 || !b) return;
     FillRoundRect(g, b, x, y, w, h, r);
     GdipDeleteBrush(b);
 }
 static void StrokeRR(GpGraphics *g, ARGB c, float wd, float x, float y, float w, float h, float r) {
-    GpPen *pen;
-    GpPath *p;
-    GdipCreatePen1(c, wd, 2, &pen);
-    GdipCreatePath(0, &p);
-    DrawRoundRectPath(p, x + wd / 2, y + wd / 2, w - wd, h - wd, r);
-    GdipDrawPath(g, pen, p);
-    GdipDeletePath(p);
+    if (!g || w <= wd || h <= wd || wd <= 0.0f) return;
+    GpPen *pen = NULL; GpPath *p = NULL;
+    if (GdipCreatePen1(c, wd, 2, &pen) != 0 || !pen) return;
+    if (GdipCreatePath(0, &p) == 0 && p) {
+        DrawRoundRectPath(p, x + wd / 2, y + wd / 2, w - wd, h - wd, r);
+        GdipDrawPath(g, pen, p);
+        GdipDeletePath(p);
+    }
     GdipDeletePen(pen);
 }
 static void DrawImg(GpGraphics *g, GpBitmap *src, float x, float y, float w, float h, BOOL fade) {
+    if (!g || !src || w <= 0.0f || h <= 0.0f) return;
     UINT sw = 0, sh = 0;
-    GdipGetImageWidth(src, &sw);
-    GdipGetImageHeight(src, &sh);
-    GdipDrawImageRectRect(g, src, x, y, w, h, 0, 0, (REAL)sw, (REAL)sh, 2, fade ? g_attrFade : g_attr, NULL, NULL);
+    if (GdipGetImageWidth(src, &sw) != 0 || GdipGetImageHeight(src, &sh) != 0 || !sw || !sh) return;
+    GpImageAttributes *attr = fade ? g_attrFade : g_attr;
+    GdipDrawImageRectRect(g, src, x, y, w, h, 0, 0, (REAL)sw, (REAL)sh, 2, attr, NULL, NULL);
 }
 static void DrawTextBox(GpGraphics *g, const WCHAR *t, GpFont *f, float x, float y, float w, float h, ARGB col, BOOL left) {
     GpBrush *br;
@@ -912,8 +1001,15 @@ static float TextWidth(GpGraphics *g, const WCHAR *t, GpFont *f) {
 /* ======================= icons ======================= */
 static GpBitmap *NewCache(int s, GpGraphics **gout) {
     GpBitmap *b = NULL;
-    GdipCreateBitmapFromScan0(s, s, 0, PXF_PARGB, NULL, &b);
-    if (b) { GdipGetImageGraphicsContext(b, gout); SetupG(*gout); }
+    if (gout) *gout = NULL;
+    if (s <= 0 || !gout) return NULL;
+    if (GdipCreateBitmapFromScan0(s, s, 0, PXF_PARGB, NULL, &b) != 0 || !b) return NULL;
+    if (GdipGetImageGraphicsContext(b, gout) != 0 || !*gout) {
+        GdipDisposeImage(b);
+        *gout = NULL;
+        return NULL;
+    }
+    SetupG(*gout);
     return b;
 }
 
@@ -1052,10 +1148,11 @@ static GpBitmap *LetterTile(const WCHAR *name, int cs) {
     HsvRgb(hue, 0.75f, 0.70f, &r2, &g2, &b2);
     float m = cs * 0.06f;
     RectF rc = { m, m, cs - 2 * m, cs - 2 * m };
-    GpBrush *br;
-    GdipCreateLineBrushFromRect(&rc, ARGBC(255, r1, g1, b1), ARGBC(255, r2, g2, b2), 1, 0, &br);
-    FillRoundRect(g, br, m, m, cs - 2 * m, cs - 2 * m, cs * 0.22f);
-    GdipDeleteBrush(br);
+    GpBrush *br = NULL;
+    if (GdipCreateLineBrushFromRect(&rc, ARGBC(255, r1, g1, b1), ARGBC(255, r2, g2, b2), 1, 0, &br) == 0 && br) {
+        FillRoundRect(g, br, m, m, cs - 2 * m, cs - 2 * m, cs * 0.22f);
+        GdipDeleteBrush(br);
+    }
     WCHAR ch[3] = { 0, 0, 0 };
     const WCHAR *p = name;
     if (StrCmpNIW(p, L"www.", 4) == 0) p += 4;
@@ -1086,10 +1183,11 @@ static GpBitmap *FaviconBitmap(const WCHAR *file, int cs) {
         if (out) {
             float m = cs * 0.06f;
             RectF rc = { m, m, cs - 2 * m, cs - 2 * m };
-            GpBrush *br;
-            GdipCreateLineBrushFromRect(&rc, ARGBC(255, 255, 255, 255), ARGBC(255, 232, 234, 240), 1, 0, &br);
-            FillRoundRect(g, br, m, m, cs - 2 * m, cs - 2 * m, cs * 0.22f);
-            GdipDeleteBrush(br);
+            GpBrush *br = NULL;
+            if (GdipCreateLineBrushFromRect(&rc, ARGBC(255, 255, 255, 255), ARGBC(255, 232, 234, 240), 1, 0, &br) == 0 && br) {
+                FillRoundRect(g, br, m, m, cs - 2 * m, cs - 2 * m, cs * 0.22f);
+                GdipDeleteBrush(br);
+            }
             float s = cs * 0.55f, o = (cs - s) / 2;
             DrawImg(g, src, o, o, s, s, FALSE);
             GdipDeleteGraphics(g);
@@ -1199,10 +1297,10 @@ static DWORD WINAPI DlThread(LPVOID p) {
     } else {
         static const WCHAR *fmts[4] = { L"https://www.google.com/s2/favicons?domain=%s&sz=128", L"https://%s/apple-touch-icon.png",
                                         L"https://%s/favicon.ico", L"https://icons.duckduckgo.com/ip3/%s.ico" };
-        WCHAR cand[4][MAX_PATH + 8] = { 0 }, u[700];
+        WCHAR cand[4][MAX_PATH + 8], u[700];
         UINT best = 0;
         int bi = -1;
-        for (int k = 0; k < (int)(sizeof fmts / sizeof fmts[0]); k++) {
+        for (int k = 0; k < 4; k++) {
             wsprintfW(cand[k], L"%s.%d", j->file, k);
             wsprintfW(u, fmts[k], j->host);
             if (DlOne(u, cand[k])) {
@@ -1212,7 +1310,7 @@ static DWORD WINAPI DlThread(LPVOID p) {
             }
         }
         if (bi >= 0) MoveFileExW(cand[bi], j->file, MOVEFILE_REPLACE_EXISTING);
-        for (int k = 0; k < (int)(sizeof cand / sizeof cand[0]); k++) if (cand[k][0]) DeleteFileW(cand[k]);
+        for (int k = 0; k < 4; k++) DeleteFileW(cand[k]);
     }
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_ICON, 0, 0);
     CoUninitialize();
@@ -1266,26 +1364,24 @@ static void BuildGroupIcon(Item *g) {
     if (g->appmode & 2) {   /* wide: two icon slots, up to 8 thumbnails in a 4 x 2 grid */
         GpBitmap *wb = NULL;
         GpGraphics *wg = NULL;
-        GdipCreateBitmapFromScan0(cs * 2, cs, 0, PXF_PARGB, NULL, &wb);
-        if (!wb) return;
-        GdipGetImageGraphicsContext(wb, &wg);
+        if (GdipCreateBitmapFromScan0(cs * 2, cs, 0, PXF_PARGB, NULL, &wb) != 0 || !wb) return;
+        if (GdipGetImageGraphicsContext(wb, &wg) != 0 || !wg) { GdipDisposeImage(wb); return; }
         SetupG(wg);
         float m = cs * 0.04f, ww = cs * 2 - 2 * m, hh = cs - 2 * m, rr = cs * (cfg.plateMode ? cfg.plateRadius / 100.f : 0.22f);
         if (rr > hh / 2) rr = hh / 2;
         if (cfg.plateMode) { /* the plate is drawn by the dock / launchpad / group strip, not baked in */ }
         else {
             RectF rc = { m, m, ww, hh };
-            GpBrush *br;
-            if (g_dark) GdipCreateLineBrushFromRect(&rc, ARGBC(78, 255, 255, 255), ARGBC(44, 255, 255, 255), 1, 0, &br);
-            else GdipCreateLineBrushFromRect(&rc, ARGBC(205, 255, 255, 255), ARGBC(185, 226, 229, 238), 1, 0, &br);
-            FillRoundRect(wg, br, m, m, ww, hh, rr);
-            GdipDeleteBrush(br);
+            GpBrush *br = NULL;
+            GpStatus bs = g_dark ? GdipCreateLineBrushFromRect(&rc, ARGBC(78, 255, 255, 255), ARGBC(44, 255, 255, 255), 1, 0, &br)
+                                 : GdipCreateLineBrushFromRect(&rc, ARGBC(205, 255, 255, 255), ARGBC(185, 226, 229, 238), 1, 0, &br);
+            if (bs == 0 && br) { FillRoundRect(wg, br, m, m, ww, hh, rr); GdipDeleteBrush(br); }
             StrokeRR(wg, g_dark ? ARGBC(90, 255, 255, 255) : ARGBC(55, 0, 0, 0), cs * 0.015f + 0.5f, m, m, ww, hh, rr);
         }
         float cell = cs * 0.37f, gap = cs * 0.07f, ox = (cs * 2 - 4 * cell - 3 * gap) / 2, oy = (cs - 2 * cell - gap) / 2;
         for (int k = 0; k < 8; k++) {
             float x = ox + (k % 4) * (cell + gap), y = oy + (k / 4) * (cell + gap);
-            if (k < g->nk && g->kids[k].icon) DrawImg(wg, g->kids[k].icon, x, y, cell, cell, FALSE);
+            if (k < g->nk && ItemIco(&g->kids[k])) DrawImg(wg, ItemIco(&g->kids[k]), x, y, cell, cell, FALSE);
             else StrokeRR(wg, g_dark ? ARGBC(46, 255, 255, 255) : ARGBC(40, 0, 0, 0), 1.2f, x + cell * 0.1f, y + cell * 0.1f, cell * 0.8f, cell * 0.8f, cell * 0.2f);
         }
         GdipDeleteGraphics(wg);
@@ -1301,16 +1397,15 @@ static void BuildGroupIcon(Item *g) {
     if (cfg.plateMode) { /* the plate is drawn by the dock / launchpad / group strip, not baked in */ }
     else {
         RectF rc = { m, m, w, w };
-        GpBrush *br;
-        if (g_dark) GdipCreateLineBrushFromRect(&rc, ARGBC(78, 255, 255, 255), ARGBC(44, 255, 255, 255), 1, 0, &br);
-        else GdipCreateLineBrushFromRect(&rc, ARGBC(205, 255, 255, 255), ARGBC(185, 226, 229, 238), 1, 0, &br);
-        FillRoundRect(gr, br, m, m, w, w, rr);
-        GdipDeleteBrush(br);
+        GpBrush *br = NULL;
+        GpStatus bs = g_dark ? GdipCreateLineBrushFromRect(&rc, ARGBC(78, 255, 255, 255), ARGBC(44, 255, 255, 255), 1, 0, &br)
+                             : GdipCreateLineBrushFromRect(&rc, ARGBC(205, 255, 255, 255), ARGBC(185, 226, 229, 238), 1, 0, &br);
+        if (bs == 0 && br) { FillRoundRect(gr, br, m, m, w, w, rr); GdipDeleteBrush(br); }
         StrokeRR(gr, g_dark ? ARGBC(90, 255, 255, 255) : ARGBC(55, 0, 0, 0), cs * 0.015f + 0.5f, m, m, w, w, rr);
     }
     float cell = cs * 0.34f, gap = cs * 0.07f, o = (cs - 2 * cell - gap) / 2;
     for (int k = 0; k < g->nk && k < 4; k++)
-        if (g->kids[k].icon) DrawImg(gr, g->kids[k].icon, o + (k % 2) * (cell + gap), o + (k / 2) * (cell + gap), cell, cell, FALSE);
+        if (ItemIco(&g->kids[k])) DrawImg(gr, ItemIco(&g->kids[k]), o + (k % 2) * (cell + gap), o + (k / 2) * (cell + gap), cell, cell, FALSE);
     GdipDeleteGraphics(gr);
     g->icon = b;
 }
@@ -1509,6 +1604,38 @@ static BOOL GenericDir(const WCHAR *d) {   /* too common to identify one applica
     return n < 2;
 }
 
+
+/* 快捷方式指向 UWP 时，目标常常是 explorer.exe 或空；真正的身份在 ShellLink 的 PIDL 里（AUMID）。 */
+static BOOL LnkAumid(const WCHAR *lnk, WCHAR *out, int n) {
+    out[0] = 0;
+    IShellLinkW *psl = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&psl)) || !psl) return FALSE;
+    IPersistFile *ppf = NULL;
+    BOOL ok = FALSE;
+    if (SUCCEEDED(IShellLinkW_QueryInterface(psl, &IID_IPersistFile, (void **)&ppf))) {
+        if (SUCCEEDED(IPersistFile_Load(ppf, lnk, STGM_READ))) {
+            LPITEMIDLIST pidl = NULL;
+            if (SUCCEEDED(IShellLinkW_GetIDList(psl, &pidl)) && pidl) {
+                PWSTR parse = NULL;
+                if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &parse)) && parse) {
+                    const WCHAR *a = parse;
+                    if (StrCmpNIW(a, L"shell:AppsFolder\\", 17) == 0) a += 17;
+                    /* AUMID 形如 Microsoft.WindowsCalculator_8wekyb3d8bbwe!App，不含路径分隔符 */
+                    if (a[0] && wcsstr(a, L"!") && !wcschr(a, L'\\') && !PathMatchSpecW(a, L"*.exe")) {
+                        lstrcpynW(out, a, n);
+                        ok = TRUE;
+                    }
+                    CoTaskMemFree(parse);
+                }
+                CoTaskMemFree(pidl);
+            }
+        }
+        IPersistFile_Release(ppf);
+    }
+    IShellLinkW_Release(psl);
+    return ok;
+}
+
 static void ResolveTarget(Item *it) {
     it->target[0] = 0; it->tdir[0] = 0; it->aumid[0] = 0;
     if (it->type != T_FILE) return;
@@ -1520,6 +1647,12 @@ static void ResolveTarget(Item *it) {
         if (ReadLnk(it->path, t, a, il, &ix) && t[0]) {
             lstrcpynW(any, t, MAX_PATH);
             if (PathMatchSpecW(t, L"*.exe")) lstrcpynW(it->target, t, MAX_PATH);
+        }
+        WCHAR aum[160];
+        if (LnkAumid(it->path, aum, 160)) {
+            lstrcpynW(it->aumid, aum, 160);
+            /* UWP 快捷方式的目标经常是 explorer.exe：保留它会把资源管理器点亮 */
+            if (!lstrcmpiW(PathFindFileNameW(it->target), L"explorer.exe")) it->target[0] = 0;
         }
     } else if (PathMatchSpecW(it->path, L"*.exe")) { lstrcpynW(it->target, it->path, MAX_PATH); lstrcpynW(any, it->path, MAX_PATH); }
     if (any[0]) {
@@ -1541,12 +1674,15 @@ static void FillItem(Item *it, int type, int appmode, const WCHAR *name, const W
 }
 
 static void FreeItem(Item *it) {
-    if (it->icon) GdipDisposeImage(it->icon);
+    if (!it) return;
+    if (it->icon) { GdipDisposeImage(it->icon); it->icon = NULL; }
+    if (it->iconDark) { GdipDisposeImage(it->iconDark); it->iconDark = NULL; }
     if (it->kids) {
-        for (int k = 0; k < it->nk; k++) if (it->kids[k].icon) GdipDisposeImage(it->kids[k].icon);
+        for (int k = 0; k < it->nk; k++) FreeItem(&it->kids[k]);
         HeapFree(GetProcessHeap(), 0, it->kids);
+        it->kids = NULL;
     }
-    it->icon = NULL; it->kids = NULL; it->nk = 0;
+    it->nk = 0;
 }
 
 static int PinnedCount(void) {
@@ -1609,6 +1745,7 @@ static void MergeInto(int from, int to) {
     Item *a = &items[from], *t = &items[to];
     if (a->type == T_SEP || a->type == T_GROUP || t->type == T_SEP) return;
     Item dragged = *a;
+ /* tab membership belongs to the destination group, never the source item */
     if (t->type == T_GROUP) {
         if (!KidAdd(t, &dragged)) return;
     } else {
@@ -1620,8 +1757,8 @@ static void MergeInto(int from, int to) {
         g.cur = t->cur;
         g.kids = (Item *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Item) * MAXK);
         if (!g.kids) return;
-        g.kids[0] = *t; g.kids[0].temp = 0; g.kids[0].cur = 0;
-        g.kids[1] = dragged; g.kids[1].temp = 0; g.kids[1].cur = 0;
+        g.kids[0] = *t; g.kids[0].temp = 0; g.kids[0].cur = 0; 
+        g.kids[1] = dragged; g.kids[1].temp = 0; g.kids[1].cur = 0; 
         g.nk = 2;
         BuildGroupIcon(&g);
         items[to] = g;
@@ -1694,6 +1831,13 @@ static BOOL BuildFromPidl(Item *it, LPCITEMIDLIST pidl) {
     if (GetFileAttributesW(parse) != INVALID_FILE_ATTRIBUTES) ok = BuildItem(it, parse);
     else if (StrCmpNIW(parse, L"shell:", 6) == 0 || StrCmpNIW(parse, L"::{", 3) == 0) {
         FillItem(it, T_FILE, 0, disp ? disp : L"应用", parse, NULL);
+        ok = TRUE;
+    } else if (parse[0] && wcsstr(parse, L"!") && !wcschr(parse, L'\\') && !PathMatchSpecW(parse, L"*.exe")) {
+        /* 从开始菜单拖入的 UWP / Microsoft Store 应用：解析名只有 AUMID
+           （如 Microsoft.WindowsCalculator_8wekyb3d8bbwe!App），需要补成 shell:AppsFolder 才能启动 */
+        WCHAR full[MAX_PATH];
+        wsprintfW(full, L"shell:AppsFolder\\%s", parse);
+        FillItem(it, T_FILE, 0, disp ? disp : L"应用", full, NULL);
         ok = TRUE;
     }
     if (parse) CoTaskMemFree(parse);
@@ -1866,6 +2010,60 @@ static void WItem(WBuf *w, const WCHAR *key, const Item *it) {
     WCat(w, t); WCat(w, it->args); WCat(w, L"|"); WCat(w, it->icon_dark); WCat(w, L"\r\n");
 }
 
+/* Preserve launchpad metadata from the 2.0.0 INI while the rest of the file is atomically rewritten.
+   Read the original file as text instead of using GetPrivateProfileSection (which truncates at 32K). */
+static void WPreserveLaunchpadSections(WBuf *w) {
+    HANDLE f = CreateFileW(g_ini, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER fs;
+    if (!GetFileSizeEx(f, &fs) || fs.QuadPart <= 0 || fs.QuadPart > 16 * 1024 * 1024) { CloseHandle(f); return; }
+    DWORD cb = (DWORD)fs.QuadPart, got = 0;
+    BYTE *raw = (BYTE *)HeapAlloc(GetProcessHeap(), 0, cb + 4);
+    if (!raw) { CloseHandle(f); return; }
+    BOOL ok = ReadFile(f, raw, cb, &got, NULL) && got == cb;
+    CloseHandle(f);
+    if (!ok) { HeapFree(GetProcessHeap(), 0, raw); return; }
+    WCHAR *src = NULL;
+    int chars = 0;
+    BOOL srcOwned = FALSE;
+    if (cb >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        src = (WCHAR *)(raw + 2); chars = (int)((cb - 2) / sizeof(WCHAR));
+    } else {
+        UINT cp = (cb >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) ? CP_UTF8 : CP_ACP;
+        DWORD off = (cp == CP_UTF8) ? 3 : 0;
+        chars = MultiByteToWideChar(cp, 0, (LPCCH)(raw + off), (int)(cb - off), NULL, 0);
+        if (chars > 0) {
+            src = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (chars + 1) * sizeof(WCHAR));
+            if (src) { srcOwned = TRUE; MultiByteToWideChar(cp, 0, (LPCCH)(raw + off), (int)(cb - off), src, chars); }
+        }
+    }
+    if (src && chars > 0) {
+        src[chars] = 0;
+        BOOL keep = FALSE;
+        WCHAR *p = src;
+        while (*p) {
+            WCHAR *line = p;
+            while (*p && *p != L'\r' && *p != L'\n') p++;
+            WCHAR end = *p; *p = 0;
+            WCHAR *q = line; while (*q == L' ' || *q == L'\t') q++;
+            if (*q == L'[') {
+                WCHAR sec[48] = L"";
+                WCHAR *e = wcschr(q + 1, L']');
+                if (e) {
+                    size_t n = (size_t)(e - (q + 1)); if (n >= 48) n = 47;
+                    wmemcpy(sec, q + 1, n); sec[n] = 0;
+                }
+                keep = (lstrcmpiW(sec, L"LpTags") == 0 || lstrcmpiW(sec, L"LpCat") == 0);
+            }
+            if (keep) { WCat(w, line); WCat(w, L"\r\n"); }
+            if (end == L'\r' && p[1] == L'\n') p += 2;
+            else if (end) p++;
+        }
+        if (srcOwned) HeapFree(GetProcessHeap(), 0, src);
+    }
+    HeapFree(GetProcessHeap(), 0, raw);
+}
+
 /* the whole ini is serialised in memory and swapped in atomically, so a crash or a cleaner tool killing the
    process can never leave a half-written configuration behind */
 static void SaveNow(void) {
@@ -1897,14 +2095,11 @@ static void SaveNow(void) {
     }
     { WCHAR t[48]; wsprintfW(t, L"Count=%d\r\n", si); WCat(&w, t); }
     WCat(&w, gr.b);
-    WCat(&w, L"[TrayApps]\r\n");
-    { WCHAR t[32]; wsprintfW(t, L"Count=%d\r\n", g_ntrayApps); WCat(&w, t); }
-    for (int i = 0; i < g_ntrayApps; i++) {
-        WCHAR k[32];
-        wsprintfW(k, L"Path%d=", i); WCat(&w, k); WCat(&w, g_trayApps[i].exe); WCat(&w, L"\r\n");
-        wsprintfW(k, L"Class%d=", i); WCat(&w, k); WCat(&w, g_trayApps[i].cls); WCat(&w, L"\r\n");
-        wsprintfW(k, L"Title%d=", i); WCat(&w, k); WCat(&w, g_trayApps[i].title); WCat(&w, L"\r\n");
-        wsprintfW(k, L"Name%d=", i); WCat(&w, k); WCat(&w, g_trayApps[i].name); WCat(&w, L"\r\n");
+    WPreserveLaunchpadSections(&w);  /* do not discard 2.0.0 launchpad tags/categories before they migrate */
+    {   /* keep the independently persisted draggable widget order when the main INI is atomically rewritten */
+        WCHAR wo[160] = L"";
+        GetPrivateProfileStringW(L"Widgets", L"Order", L"", wo, 160, g_ini);
+        if (wo[0]) { WCat(&w, L"[Widgets]\r\nOrder="); WCat(&w, wo); WCat(&w, L"\r\n"); }
     }
     WCHAR tmp[MAX_PATH + 8];
     lstrcpyW(tmp, g_ini);
@@ -1923,9 +2118,9 @@ static void SaveNow(void) {
 }
 
 static BOOL ParseItemLine(const WCHAR *line, Item *it) {
-    WCHAR v[2600], *f[8] = { 0 };
+    WCHAR v[2600], *f[9] = { 0 };
     lstrcpynW(v, line, 2600);
-    int n = SplitFields(v, f, 8);
+    int n = SplitFields(v, f, 9);
     if (n < 4) return FALSE;
     int type = _wtoi(f[0]);
     if (type < 0 || type > 6) return FALSE;
@@ -1960,9 +2155,9 @@ static void LoadItems(void) {
     BOOL newSess = NewSession();
     int cnt = (int)GetPrivateProfileIntW(L"Items", L"Count", 0, g_ini);
     for (int i = 0; i < cnt && i < MAXI; i++) {
-        WCHAR k[24], v[2200];
+        WCHAR k[24], v[2600];
         wsprintfW(k, L"I%d", i);
-        GetPrivateProfileStringW(L"Items", k, L"", v, 2200, g_ini);
+        GetPrivateProfileStringW(L"Items", k, L"", v, 2600, g_ini);
         Item it;
         if (!ParseItemLine(v, &it)) continue;
         if (it.type == T_GROUP) {
@@ -1972,7 +2167,7 @@ static void LoadItems(void) {
             for (int j = 0; j < nk && j < MAXK; j++) {
                 Item kid;
                 wsprintfW(k, L"G%d_%d", i, j);
-                GetPrivateProfileStringW(L"Groups", k, L"", v, 2200, g_ini);
+                GetPrivateProfileStringW(L"Groups", k, L"", v, 2600, g_ini);
                 if (ParseItemLine(v, &kid)) KidAdd(&it, &kid);
             }
             if (!it.kids) it.kids = (Item *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Item) * MAXK);
@@ -2119,10 +2314,6 @@ static void ImportConfig(HWND parent) {
     HeapFree(GetProcessHeap(), 0, b);
     /* merge only the parts the file actually contains */
     CopySection(L"Settings", imp, g_ini);
-    if ((int)GetPrivateProfileIntW(L"TrayApps", L"Count", -1, imp) >= 0) {
-        WritePrivateProfileStringW(L"TrayApps", NULL, NULL, g_ini);
-        CopySection(L"TrayApps", imp, g_ini);
-    }
     if ((int)GetPrivateProfileIntW(L"Items", L"Count", -1, imp) >= 0) {
         WritePrivateProfileStringW(L"Items", NULL, NULL, g_ini);
         WritePrivateProfileStringW(L"Groups", NULL, NULL, g_ini);
@@ -2136,7 +2327,8 @@ static void ImportConfig(HWND parent) {
 
 /* ======================= geometry ======================= */
 static HMONITOR g_mons[8];
-static int g_nmon;
+static int g_monOverride = -1;
+   /* cfg.monFollow 选中的显示器下标；-1 = 用 cfg.monitor */
 static BOOL CALLBACK MonEnum(HMONITOR m, HDC dc, LPRECT r, LPARAM l) { if (g_nmon < 8) g_mons[g_nmon++] = m; return TRUE; }
 
 static void GetMon(void) {
@@ -2152,15 +2344,50 @@ static void GetMon(void) {
         GetMonitorInfoW(MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &g_mi);
         return;
     }
-    GetMonitorInfoW((cfg.monitor < g_nmon) ? g_mons[cfg.monitor] : g_mons[0], &g_mi);
+    {   int sel = (g_monOverride >= 0) ? g_monOverride : cfg.monitor;
+        if (sel >= g_nmon) sel = 0;   /* “所有显示器”模式：主 Dock 放主屏，其余由镜像窗口显示 */
+        GetMonitorInfoW((sel >= 0 && sel < g_nmon) ? g_mons[sel] : g_mons[0], &g_mi); }
 }
 
 static float g_ce, g_reflH, g_accH = 210.f;
-enum { W_CLOCK, W_NOTIFY, W_CC, W_RES, W_TOOL, W_MODE, W_TRAY, W_POWER, W_N, W_HUB = W_N };
+enum { W_CLOCK, W_NOTIFY, W_CC, W_RES, W_TOOL, W_MODE, W_TRAY, W_POWER, W_BATT, W_IME, W_N, W_HUB = W_N };
 static int g_wk[W_N], g_wn, g_wWid[W_N];
 static float g_wU[W_N];
 static RECT g_wScr[W_N];
+static int g_widgetOrder[W_N] = { W_CLOCK, W_NOTIFY, W_CC, W_RES, W_TOOL, W_MODE, W_TRAY, W_POWER, W_BATT, W_IME };
+static BOOL g_widgetOrderLoaded;
+static int g_widgetPress = -1, g_widgetDrag = -1;
+static POINT g_widgetDown;
+static BOOL g_widgetWasDragged;
 
+
+static void WidgetOrderLoad(void) {
+    if (g_widgetOrderLoaded) return;
+    int def[W_N] = { cfg.wOrder ? W_NOTIFY : W_CLOCK, cfg.wOrder ? W_CLOCK : W_NOTIFY, W_CC, W_RES, W_TOOL, W_MODE, W_TRAY, W_POWER, W_BATT, W_IME };
+    for (int i = 0; i < W_N; i++) g_widgetOrder[i] = def[i];
+    WCHAR v[160] = L"";
+    GetPrivateProfileStringW(L"Widgets", L"Order", L"", v, 160, g_ini);
+    if (v[0]) {
+        int out[W_N], n = 0, seen[W_N] = { 0 }; WCHAR *q = v;
+        while (*q && n < W_N) { int id = (int)wcstol(q, &q, 10); if (id >= 0 && id < W_N && !seen[id]) { out[n++] = id; seen[id] = 1; } while (*q && *q != L',') q++; if (*q == L',') q++; }
+        for (int id = 0; id < W_N; id++) if (!seen[id]) out[n++] = id;
+        for (int i = 0; i < W_N; i++) g_widgetOrder[i] = out[i];
+    }
+    g_widgetOrderLoaded = TRUE;
+}
+static void WidgetOrderSave(void) {
+    WCHAR v[96]; int n = 0;
+    for (int i = 0; i < W_N; i++) n += wsprintfW(v + n, L"%s%d", i ? L"," : L"", g_widgetOrder[i]);
+    WritePrivateProfileStringW(L"Widgets", L"Order", v, g_ini);
+}
+static void WidgetOrderSwap(int a, int b) {
+    int ia = -1, ib = -1;
+    for (int i = 0; i < W_N; i++) { if (g_widgetOrder[i] == a) ia = i; if (g_widgetOrder[i] == b) ib = i; }
+    if (ia < 0 || ib < 0 || ia == ib) return;
+    int t = g_widgetOrder[ia]; g_widgetOrder[ia] = g_widgetOrder[ib]; g_widgetOrder[ib] = t;
+    WidgetOrderSave();
+    UpdateGeometry();
+}
 
 static void CalcMetrics(void) {
     float k = DpiK();
@@ -2195,16 +2422,19 @@ static void CalcMetrics(void) {
     }
     g_wn = 0;
     {
-        int ord[8] = { cfg.wOrder ? W_NOTIFY : W_CLOCK, cfg.wOrder ? W_CLOCK : W_NOTIFY, W_CC, W_RES, W_TOOL, W_MODE, W_TRAY, W_POWER };
-        for (int k = 0; k < 8; k++) {
-            if (ord[k] == W_CLOCK && cfg.clock) { g_wWid[W_CLOCK] = g_clockW; g_wk[g_wn++] = W_CLOCK; }
-            else if (ord[k] == W_NOTIFY && cfg.notifyW) { g_wWid[W_NOTIFY] = (int)(M.barH * 0.92f); g_wk[g_wn++] = W_NOTIFY; }
-            else if (ord[k] == W_CC && cfg.ctrlCenter) { g_wWid[W_CC] = (int)(M.barH * ((cfg.wideMask & (1 << W_CC)) ? 1.6f : 0.72f)); g_wk[g_wn++] = W_CC; }
-            else if (ord[k] == W_RES && cfg.resMon) { g_wWid[W_RES] = (int)(M.barH * ((cfg.wideMask & (1 << W_RES)) ? 2.2f : 1.16f)); g_wk[g_wn++] = W_RES; }
-            else if (ord[k] == W_TOOL && cfg.toolW) { g_wWid[W_TOOL] = (int)(M.barH * ((cfg.wideMask & (1 << W_TOOL)) ? 1.6f : 0.72f)); g_wk[g_wn++] = W_TOOL; }
-            else if (ord[k] == W_MODE && cfg.modeW) { g_wWid[W_MODE] = (int)(M.barH * 0.72f); g_wk[g_wn++] = W_MODE; }
-            else if (ord[k] == W_TRAY && cfg.trayW) { g_wWid[W_TRAY] = (int)(M.barH * 0.72f); g_wk[g_wn++] = W_TRAY; }
-            else if (ord[k] == W_POWER && cfg.powerW) { g_wWid[W_POWER] = (int)(M.barH * 0.72f); g_wk[g_wn++] = W_POWER; }
+        WidgetOrderLoad();
+        for (int k = 0; k < W_N; k++) {
+            int ord = g_widgetOrder[k];
+            if (ord == W_CLOCK && cfg.clock) { g_wWid[W_CLOCK] = g_clockW; g_wk[g_wn++] = W_CLOCK; }
+            else if (ord == W_NOTIFY && cfg.notifyW) { g_wWid[W_NOTIFY] = (int)(M.barH * 0.92f); g_wk[g_wn++] = W_NOTIFY; }
+            else if (ord == W_CC && cfg.ctrlCenter) { g_wWid[W_CC] = (int)(M.barH * ((cfg.wideMask & (1 << W_CC)) ? 1.6f : 0.72f)); g_wk[g_wn++] = W_CC; }
+            else if (ord == W_RES && cfg.resMon) { g_wWid[W_RES] = (int)(M.barH * ((cfg.wideMask & (1 << W_RES)) ? 2.2f : 1.16f)); g_wk[g_wn++] = W_RES; }
+            else if (ord == W_TOOL && cfg.toolW) { g_wWid[W_TOOL] = (int)(M.barH * ((cfg.wideMask & (1 << W_TOOL)) ? 1.6f : 0.72f)); g_wk[g_wn++] = W_TOOL; }
+            else if (ord == W_MODE && cfg.modeW) { g_wWid[W_MODE] = (int)(M.barH * 0.72f); g_wk[g_wn++] = W_MODE; }
+            else if (ord == W_TRAY && cfg.trayW) { g_wWid[W_TRAY] = (int)(M.barH * 0.72f); g_wk[g_wn++] = W_TRAY; }
+            else if (ord == W_POWER && cfg.powerW) { g_wWid[W_POWER] = (int)(M.barH * 0.72f); g_wk[g_wn++] = W_POWER; }
+            else if (ord == W_BATT && cfg.battW) { g_wWid[W_BATT] = (int)(M.barH * ((cfg.wideMask & (1 << W_BATT)) ? 2.15f : 0.72f)); g_wk[g_wn++] = W_BATT; }
+            else if (ord == W_IME && cfg.imeW) { g_wWid[W_IME] = (int)(M.barH * 0.72f); g_wk[g_wn++] = W_IME; }
         }
     }
     if (cfg.statusBar) g_wn = 0;   /* the top status bar replaces the dock widgets */
@@ -2213,7 +2443,9 @@ static void CalcMetrics(void) {
         for (int k = 0; k < g_wn; k++) g_wWid[g_wk[k]] = (int)M.barH;
         g_ce = M.barH + M.g + 6; /* side docks expose one compact 1x1 widget launcher */
     } else {
-        for (int k = 0; k < g_wn; k++) g_ce += (float)g_wWid[g_wk[k]] + M.g + 6;
+        float wg = (M.g + 6) * (float)(cfg.widgetCompact < 25 ? 25 : cfg.widgetCompact > 100 ? 100 : cfg.widgetCompact) / 100.f;
+        if (wg < Sc(3)) wg = Sc(3);
+        for (int k = 0; k < g_wn; k++) g_ce += (float)g_wWid[g_wk[k]] + wg;
     }
     float over = (M.Z - M.S - M.pad > 0 ? M.Z - M.S - M.pad : 0) + M.S * 0.55f + 34 + 8;
     if (!Horiz()) over += 170;
@@ -2325,15 +2557,18 @@ static BOOL g_waBaseSaved, g_waSet;
    works the same whether the taskbar is visible, auto-hidden or permanently hidden, and it does not
    depend on the Shell accepting our AppBar (it can answer ABM_NEW/SETPOS with 0). */
 static void ApplyWorkArea(void) {
-    BOOL want = (cfg.taskHide == 2) && cfg.reserve && cfg.mode == 0 && !gFsTgt && !g_fsKind;
+    /* Permanent taskbar hiding must restore the full monitor work area even when the Dock itself
+       auto-hides.  Reserve only the Dock strip when the user explicitly asks for it. */
+    BOOL want = (cfg.taskHide == 2);
 
     if (!want) {
         if (g_waSet && g_waBaseSaved) { SystemParametersInfoW(SPI_SETWORKAREA, 0, &g_waBase, 0); g_waSet = FALSE; }
         return;
     }
     if (!g_waBaseSaved) { SystemParametersInfoW(SPI_GETWORKAREA, 0, &g_waBase, 0); g_waBaseSaved = TRUE; }
-    RECT wa = (cfg.taskHide == 0) ? g_waBase : g_mi.rcMonitor;
-    int th = (int)(M.barH + M.margin + 4);
+    RECT wa = g_mi.rcMonitor;
+    BOOL reserveDock = cfg.reserve && cfg.mode == 0 && !(cfg.sbOnly && cfg.statusBar);
+    int th = reserveDock ? (int)(M.barH + M.margin + 4) : 0;
     if (th > 0) {
         switch (cfg.edge) {
         case E_TOP: wa.top += th; break;
@@ -2371,7 +2606,31 @@ static BOOL AppBarSpaceReserved(void) {
 
 static void UpdateGeometry(void) {
     GetMon();
-    SyncDockDpi();
+    {   /* Dock 所在显示器变化时，设置窗口跟着搬过去，并按新 DPI 重新排版 */
+        static int lastSel = -1;
+        int sel = (g_monOverride >= 0) ? g_monOverride : cfg.monitor;
+        if (g_hset && lastSel >= 0 && sel != lastSel) {
+            int W2 = Sc(900), H2 = Sc(680);
+            RECT wa2 = g_mi.rcWork;
+            if (W2 > wa2.right - wa2.left - Sc(40)) W2 = wa2.right - wa2.left - Sc(40);
+            if (H2 > wa2.bottom - wa2.top - Sc(40)) H2 = wa2.bottom - wa2.top - Sc(40);
+            if (W2 < Sc(560)) W2 = Sc(560);
+            if (H2 < Sc(420)) H2 = Sc(420);
+            RECT rr = { 0, 0, W2, H2 };
+            AdjustWindowRect(&rr, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX, FALSE);
+            int ww = rr.right - rr.left, hh = rr.bottom - rr.top;
+            int px = wa2.left + ((wa2.right - wa2.left) - ww) / 2;
+            int py = wa2.top + ((wa2.bottom - wa2.top) - hh) / 3;
+            SetWindowPos(g_hset, NULL, px, py, ww, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+            SettingsRedraw();
+        }
+        lastSel = sel;
+    }
+    {   static int lastDpi;
+        SyncDockDpi();
+        if (lastDpi && lastDpi != g_dpi) RebuildDockFonts();   /* 跨不同缩放比例的显示器：字体与几何一起重建 */
+        lastDpi = g_dpi;
+    }
     CalcMetrics();
     ApplyWorkArea();
     LW = M.lw; LH = M.lh;
@@ -2382,7 +2641,7 @@ static void UpdateGeometry(void) {
        game / video window when the dock is summoned with the hotkey */
     /* With an auto-hidden/hidden taskbar, reserve the physical monitor edge instead of
        letting Explorer's taskbar appbar leave a taskbar-height gap above the Dock. */
-    BOOL res = cfg.reserve && cfg.mode == 0 && g_hwnd && !gFsTgt && !g_fsKind && cfg.taskHide != 2;
+    BOOL res = cfg.reserve && cfg.mode == 0 && g_hwnd && !gFsTgt && !g_fsKind && cfg.taskHide != 2 && !(cfg.sbOnly && cfg.statusBar);
     if (g_hwnd) SetupAppBar(res, (int)(M.barH + M.margin + 4));
     /* If the app bar registration was refused there is no reserved rectangle yet. Positioning the dock
        against the zeroed g_abRect would push it off-screen (winY = -height); use the work area instead
@@ -2428,8 +2687,13 @@ static void BlurPass(BYTE *src, BYTE *dst, int w, int h, int r, BOOL horiz) {
         }
 }
 
+static void ReleaseDockFrost(void) {
+    if (g_frost) { GdipDisposeImage(g_frost); g_frost = NULL; }
+    if (g_fbmp && g_fdc) { SelectObject(g_fdc, g_fold); DeleteObject(g_fbmp); g_fbmp = NULL; }
+    g_fbits = NULL; g_fw = g_fh = 0;
+}
 static BOOL UpdateFrost(void) {
-    if (cfg.bgMode != 2 || !g_dib || gFsHidden || !g_fdc) return FALSE;
+    if (EcoActive() || cfg.bgMode != 2 || !g_dib || gFsHidden || !g_fdc) return FALSE;
     int sc = 4, w = winW / sc, h = winH / sc;
     if (w < 8) w = 8;
     if (h < 8) h = 8;
@@ -2485,6 +2749,9 @@ static BOOL UpdateFrost(void) {
 
 /* ======================= running apps ======================= */
 static WCHAR g_scanEx[48][MAX_PATH];
+static WCHAR g_scanAppPath[48][MAX_PATH];
+static WCHAR g_scanAppName[48][128];
+static int g_nScanApp;
 typedef struct { HWND h; WCHAR exe[MAX_PATH]; WCHAR title[96]; } WinRec;
 typedef struct { BOOL seen[MAXI]; int nex, nwin; WinRec win[24]; } ScanCtx;
 static int g_trashFull = -1;
@@ -2501,7 +2768,21 @@ static BOOL ExeOfWindow(HWND h, WCHAR *out) {
     return ok;
 }
 
+/* WeChat's tray notification sink is an implementation window, never the chat UI.
+   Showing or closing it can expose a blank surface and terminate the tray process. */
+static BOOL IsTrayMessageSink(HWND h) {
+    WCHAR cls[128] = L"", title[256] = L"";
+    if (!h || !IsWindow(h) || !GetClassNameW(h, cls, 128)) return FALSE;
+    /* WeChat 4.x 的托盘消息窗类名带 Qt 前缀（如 Qt51514WxTrayIconMessageWindowClass），
+       只做精确比较会漏掉，而它面积往往比聊天窗大，会被当成主窗口选中 */
+    if (StrStrIW(cls, L"TrayIconMessage") || StrStrIW(cls, L"MessageWindow")) return TRUE;
+    GetWindowTextW(h, title, 256);
+    if (StrStrIW(title, L"WxTrayIconMessageWindow") || StrStrIW(title, L"TrayIconMessage")) return TRUE;
+    return FALSE;
+}
+
 static BOOL IsAppWindow(HWND h) {
+    if (!IsWindow(h) || IsTrayMessageSink(h)) return FALSE;
     if (!IsWindowVisible(h)) return FALSE;
     if (GetWindow(h, GW_OWNER)) return FALSE;
     if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return FALSE;
@@ -2513,112 +2794,6 @@ static BOOL IsAppWindow(HWND h) {
     GetClassNameW(h, cls, 64);
     if (!lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW") || !lstrcmpW(cls, L"Shell_TrayWnd")) return FALSE;
     return TRUE;
-}
-
-/* A user-selected main window stays addressable after its app hides it in the tray.
-   The process handle guards against PID reuse. Class and title distinguish hidden
-   login/helper windows when the dock starts again or the main HWND is recreated. */
-static void ClearTrayApps(void) {
-    for (int i = 0; i < g_ntrayApps; i++) if (g_trayApps[i].process) CloseHandle(g_trayApps[i].process);
-    ZeroMemory(g_trayApps, sizeof g_trayApps);
-    g_ntrayApps = 0;
-}
-
-static int TrayAppIndex(const WCHAR *exe) {
-    for (int i = 0; i < g_ntrayApps; i++) if (!lstrcmpiW(g_trayApps[i].exe, exe)) return i;
-    return -1;
-}
-
-static void LoadTrayApps(void) {
-    ClearTrayApps();
-    int count = (int)GetPrivateProfileIntW(L"TrayApps", L"Count", 0, g_ini);
-    if (count < 0) count = 0;
-    if (count > MAXTRAYAPPS) count = MAXTRAYAPPS;
-    for (int i = 0; i < count; i++) {
-        TrayApp a;
-        WCHAR key[32];
-        ZeroMemory(&a, sizeof a);
-        wsprintfW(key, L"Path%d", i); GetPrivateProfileStringW(L"TrayApps", key, L"", a.exe, MAX_PATH, g_ini);
-        wsprintfW(key, L"Class%d", i); GetPrivateProfileStringW(L"TrayApps", key, L"", a.cls, 128, g_ini);
-        wsprintfW(key, L"Title%d", i); GetPrivateProfileStringW(L"TrayApps", key, L"", a.title, 256, g_ini);
-        wsprintfW(key, L"Name%d", i); GetPrivateProfileStringW(L"TrayApps", key, L"", a.name, 128, g_ini);
-        if (!a.exe[0] || !a.cls[0] || !a.title[0] || TrayAppIndex(a.exe) >= 0) continue;
-        if (!a.name[0]) lstrcpynW(a.name, PathFindFileNameW(a.exe), 128);
-        g_trayApps[g_ntrayApps++] = a;
-    }
-}
-
-static void TrayWindowTitle(HWND h, WCHAR *title) {
-    GetWindowTextW(h, title, 256);
-    for (WCHAR *p = title; *p; p++) if (*p == L'\r' || *p == L'\n') *p = L' ';
-}
-
-static BOOL TrayProcessAlive(const TrayApp *a) {
-    return a->process && WaitForSingleObject(a->process, 0) == WAIT_TIMEOUT;
-}
-
-static BOOL TrayWindowValid(const TrayApp *a) {
-    if (!a->hwnd || !a->process || !IsWindow(a->hwnd)) return FALSE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(a->hwnd, &pid);
-    WCHAR cls[128];
-    GetClassNameW(a->hwnd, cls, 128);
-    /* The retained live process handle already identifies the executable. */
-    return pid == a->pid && !lstrcmpW(cls, a->cls);
-}
-
-static void FindTrayWindow(TrayApp *app) {
-    HWND window = NULL;
-    while ((window = FindWindowExW(NULL, window, app->cls, NULL)) != NULL) {
-        WCHAR title[256], exe[MAX_PATH];
-        TrayWindowTitle(window, title);
-        if (lstrcmpW(title, app->title)) continue;
-        if (!ExeOfWindow(window, exe) || lstrcmpiW(exe, app->exe)) continue;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(window, &pid);
-        if (app->process && pid != app->pid) continue;
-        if (!app->process) app->process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (app->process) { app->pid = pid; app->hwnd = window; return; }
-    }
-}
-
-static void RefreshTrayApps(void) {
-    for (int i = 0; i < g_ntrayApps; i++) {
-        TrayApp *app = &g_trayApps[i];
-        if (!TrayProcessAlive(app)) {
-            if (app->process) CloseHandle(app->process);
-            app->process = NULL; app->pid = 0; app->hwnd = NULL;
-        }
-        if (!TrayWindowValid(app)) { app->hwnd = NULL; FindTrayWindow(app); }
-        else if (IsWindowVisible(app->hwnd)) TrayWindowTitle(app->hwnd, app->title);
-    }
-}
-
-static void RemoveTrayApp(int index) {
-    if (index < 0 || index >= g_ntrayApps) return;
-    if (g_trayApps[index].process) CloseHandle(g_trayApps[index].process);
-    memmove(&g_trayApps[index], &g_trayApps[index + 1], sizeof(TrayApp) * (g_ntrayApps - index - 1));
-    ZeroMemory(&g_trayApps[--g_ntrayApps], sizeof(TrayApp));
-    SyncTrayApps();
-    ScheduleSave();
-}
-
-static void ActivateTrayApp(const Item *it) {
-    int index = TrayAppIndex(it->path);
-    if (index < 0) return;
-    RefreshTrayApps();
-    TrayApp *a = &g_trayApps[index];
-    if (!TrayProcessAlive(a)) { SetTimer(g_hwnd, T_SCAN, 50, NULL); return; }
-    if (!TrayWindowValid(a)) {
-        MessageBoxW(g_hwnd, L"应用仍在运行，但绑定的主窗口已经销毁。请先从系统托盘打开主窗口；窗口标题改变时可在设置中重新添加。", L"托盘应用常驻", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    if (cfg.clickToggle && IsWindowVisible(a->hwnd)) {
-        ToggleWindowIdx(a->hwnd, (int)(it - items));
-        return;
-    }
-    ShowWindowAsync(a->hwnd, IsIconic(a->hwnd) ? SW_RESTORE : SW_SHOW);
-    SetForegroundWindow(a->hwnd);
 }
 
 /* ---- which pinned item does a window belong to? ----
@@ -2649,6 +2824,12 @@ static BOOL GenericName(const WCHAR *n) {
     return FALSE;
 }
 
+static BOOL WeakExeName(const WCHAR *n) {   /* names far too common to identify a program by file name alone */
+    static const WCHAR *g[] = { L"setup.exe", L"install.exe", L"uninstall.exe", L"update.exe", L"updater.exe", L"launcher.exe", L"start.exe",
+                                L"run.exe", L"app.exe", L"main.exe", L"client.exe", L"game.exe", L"helper.exe", L"agent.exe", L"service.exe", L"host.exe" };
+    for (int i = 0; i < (int)(sizeof g / sizeof g[0]); i++) if (!lstrcmpiW(n, g[i])) return TRUE;
+    return FALSE;
+}
 typedef struct { WCHAR exe[MAX_PATH]; WCHAR aumid[200]; DWORD pid; BOOL host; } WinId;
 static const PROPERTYKEY k_aumid = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 5 };
 static void WinAumid(HWND h, WCHAR *out, int n) {
@@ -2764,6 +2945,13 @@ static BOOL ItemMatch(const Item *it, const WinId *w) {
     if (it->tdir[0] && !TdirAmbiguous(it)) {
         int n = lstrlenW(it->tdir);
         if (StrCmpNIW(w->exe, it->tdir, n) == 0 && w->exe[n] == L'\\') return TRUE;
+    }
+    /* Old installers: the shortcut points at another copy / spelling of the same program (a moved install, a
+       WOW64 or 8.3 path). The file name alone decides - but only when no other dock icon shares it and the
+       name is not a generic one ("setup.exe", "launcher.exe", ...). */
+    if (it->target[0] && w->exe[0]) {
+        const WCHAR *tb = PathFindFileNameW(it->target);
+        if (!lstrcmpiW(tb, PathFindFileNameW(w->exe)) && !GenericName(tb) && !WeakExeName(tb) && !TargetBaseAmbiguous(it)) return TRUE;
     }
     if (it->target[0] && w->pid && !TargetBaseAmbiguous(it) && !GenericName(PathFindFileNameW(it->target))) {   /* parent-chain matching is unsafe when versions share an EXE name */
         ProcSnap();
@@ -2887,6 +3075,8 @@ static void DisableTransitions(HWND h, BOOL on) {
     }
 }
 static void RestoreTransitions(void) { while (g_nfdis > 0) DisableTransitions(g_fdis[0], FALSE); }
+/* 魔灯（风格 2）：只有预截图成功的窗口才关闭系统最小化动画，其余窗口保留系统动画兜底，避免窗口凭空消失 */
+static void MinPreDis(HWND h) { if (cfg.minStyle != 1) DisableTransitions(h, TRUE); }
 
 /* Office documents and Explorer folders can be shown one icon per window ("separate" display) */
 static BOOL IsDocApp(const WCHAR *exe, HWND h) {
@@ -2896,6 +3086,9 @@ static BOOL IsDocApp(const WCHAR *exe, HWND h) {
     return FALSE;
 }
 
+static BOOL IsWeChatExeName(const WCHAR *name);
+static BOOL IsWeChatItem(const Item *it);
+static BOOL SameAppFamily(const WCHAR *itemExe, const WCHAR *winExe);
 static BOOL CALLBACK ScanProc(HWND h, LPARAM lp) {
     ScanCtx *c = (ScanCtx *)lp;
     if (!IsAppWindow(h) || h == g_hwnd || h == g_pv) return TRUE;
@@ -2903,14 +3096,14 @@ static BOOL CALLBACK ScanProc(HWND h, LPARAM lp) {
     if (BoundKey(h, &bk) >= 0) {   /* web icon opened as an app window: the indicator belongs to that icon */
         int bi = ItemOfKey(bk);
         if (bi >= 0) c->seen[bi] = TRUE;
-        if (cfg.minAnim) DisableTransitions(h, TRUE);
+        if (MinAnimActive()) MinPreDis(h);
         return TRUE;
     }
     WinId wid;
     WinIdOf(h, &wid);
     if (!wid.exe[0]) return TRUE;
     WCHAR *exe = wid.exe;
-    BOOL sepWin = cfg.multiMode == 1 && TrayAppIndex(exe) < 0 && IsDocApp(exe, h);
+    BOOL sepWin = cfg.multiMode == 1 && IsDocApp(exe, h);
     if (sepWin && c->nwin < 24) {
         WinRec *wr = &c->win[c->nwin++];
         wr->h = h;
@@ -2920,7 +3113,7 @@ static BOOL CALLBACK ScanProc(HWND h, LPARAM lp) {
         if (dash && dash > wr->title + 1 && dash[1] == L' ' && dash[-1] == L' ') dash[-1] = 0;   /* "Report.docx - Word" -> "Report.docx" */
     }
     BOOL known = FALSE;
-    if (cfg.minAnim) DisableTransitions(h, TRUE);
+    if (MinAnimActive()) MinPreDis(h);
     if (IsBrowserExe(exe)) {   /* an app-window web icon started before the dock: match it by its page title */
         WCHAR title[160];
         GetWindowTextW(h, title, 160);
@@ -2933,25 +3126,54 @@ static BOOL CALLBACK ScanProc(HWND h, LPARAM lp) {
     }
     for (int i = 0; i < nItems; i++) {
         if (items[i].temp || items[i].type == T_WIN) continue;
-        if (ItemMatchAny(&items[i], &wid)) { c->seen[i] = TRUE; known = TRUE; }
+        if (IsWeChatItem(&items[i])) {
+            const WCHAR *ie = items[i].target[0] ? items[i].target : items[i].path;
+            if (ie[0] && SameAppFamily(ie, wid.exe)) { c->seen[i] = TRUE; known = TRUE; continue; }
+        }
+        if (items[i].type == T_GROUP) {
+            for (int k = 0; k < items[i].nk; k++) if (ItemMatch(&items[i].kids[k], &wid)) {
+                c->seen[i] = TRUE; known = TRUE;
+                BOOL listed = FALSE;
+                for (int q = 0; q < c->nex; q++) if (!lstrcmpiW(g_scanEx[q], exe)) { listed = TRUE; break; }
+                if (!listed && c->nex < 48) lstrcpynW(g_scanEx[c->nex++], exe, MAX_PATH);
+                break;
+            }
+        } else if (ItemMatchAny(&items[i], &wid)) { c->seen[i] = TRUE; known = TRUE; }
     }
-    if (known || sepWin || wid.host || TrayAppIndex(exe) >= 0) return TRUE;
+    if (!known && wid.host && wid.aumid[0]) {   /* 未固定的 UWP / Store 应用：用 AUMID 作为临时运行项 */
+        WCHAR full[MAX_PATH];
+        wsprintfW(full, L"shell:AppsFolder\\%s", wid.aumid);
+        BOOL dup = FALSE;
+        for (int k = 0; k < g_nScanApp; k++) if (!lstrcmpiW(g_scanAppPath[k], full)) dup = TRUE;
+        if (!dup && g_nScanApp < 48) {
+            lstrcpynW(g_scanAppPath[g_nScanApp], full, MAX_PATH);
+            WCHAR t[128] = L"";
+            GetWindowTextW(h, t, 128);
+            lstrcpynW(g_scanAppName[g_nScanApp], t[0] ? t : PathFindFileNameW(full), 128);
+            g_nScanApp++;
+        }
+        return TRUE;
+    }
+    if (known || sepWin || wid.host) return TRUE;
     for (int k = 0; k < c->nex; k++) if (!lstrcmpiW(g_scanEx[k], exe)) return TRUE;
     if (c->nex < 48) lstrcpynW(g_scanEx[c->nex++], exe, MAX_PATH);
     return TRUE;
 }
 
 static int TempEnd(void) {   /* running-app icons go before the document-window section */
-    for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type == T_SEP && items[i].appmode >= 9) return i;
+    for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type == T_SEP && items[i].appmode == 9) return i;
     return nItems;
 }
 
 static BOOL SyncTemp(ScanCtx *c) {
     BOOL ch = FALSE;
     for (int i = nItems - 1; i >= 0; i--) {
-        if (!items[i].temp || items[i].type == T_SEP || items[i].type == T_WIN || items[i].type == T_TRAY) continue;
+        if (!items[i].temp || items[i].type == T_SEP || items[i].type == T_WIN) continue;
         BOOL f = FALSE;
         for (int k = 0; k < c->nex; k++) if (!lstrcmpiW(g_scanEx[k], items[i].target)) f = TRUE;
+        if (!f && StrCmpNIW(items[i].target, L"shell:AppsFolder\\", 17) == 0) {
+            for (int k = 0; k < g_nScanApp; k++) if (!lstrcmpiW(g_scanAppPath[k], items[i].target)) f = TRUE;
+        }
         if (!f || !cfg.showRunning) { RemoveItem(i); ch = TRUE; }
     }
     if (cfg.showRunning) {
@@ -2960,7 +3182,7 @@ static BOOL SyncTemp(ScanCtx *c) {
             for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type != T_SEP && !lstrcmpiW(items[i].target, g_scanEx[k])) have = TRUE;
             if (have) continue;
             BOOL hasSep = FALSE;
-            for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type == T_SEP && items[i].appmode < 9) hasSep = TRUE;
+            for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type == T_SEP && items[i].appmode != 9) hasSep = TRUE;
             if (nItems + 2 > MAXI) break;
             if (!hasSep) { Item s; FillItem(&s, T_SEP, 0, L"", L"", NULL); InsertItemStruct(TempEnd(), &s, TRUE); }
             WCHAR nm[128];
@@ -2972,53 +3194,31 @@ static BOOL SyncTemp(ScanCtx *c) {
             InsertItemStruct(TempEnd(), &it, TRUE);
             ch = TRUE;
         }
+        for (int k = 0; k < g_nScanApp; k++) {
+            BOOL have = FALSE;
+            for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type != T_SEP && !lstrcmpiW(items[i].target, g_scanAppPath[k])) have = TRUE;
+            if (have) continue;
+            BOOL hasSep = FALSE;
+            for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type == T_SEP && items[i].appmode != 9) hasSep = TRUE;
+            if (nItems + 2 > MAXI) break;
+            if (!hasSep) { Item s2; FillItem(&s2, T_SEP, 0, L"", L"", NULL); InsertItemStruct(TempEnd(), &s2, TRUE); }
+            WCHAR nm[128];
+            lstrcpynW(nm, g_scanAppName[k], 128);
+            if (!nm[0]) lstrcpynW(nm, PathFindFileNameW(g_scanAppPath[k]), 128);
+            Item it;
+            FillItem(&it, T_FILE, 0, nm, g_scanAppPath[k], NULL);
+            it.running = TRUE;
+            InsertItemStruct(TempEnd(), &it, TRUE);
+            ch = TRUE;
+        }
     }
     int nt = 0, ns = 0;
-    for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type != T_WIN && items[i].type != T_TRAY && !(items[i].type == T_SEP && items[i].appmode >= 9)) { if (items[i].type == T_SEP) ns++; else nt++; }
+    for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type != T_WIN && !(items[i].type == T_SEP && items[i].appmode == 9)) { if (items[i].type == T_SEP) ns++; else nt++; }
     if (nt == 0 && ns > 0) {
-        for (int i = nItems - 1; i >= 0; i--) if (items[i].temp && items[i].type == T_SEP && items[i].appmode < 9) RemoveItem(i);
+        for (int i = nItems - 1; i >= 0; i--) if (items[i].temp && items[i].type == T_SEP && items[i].appmode != 9) RemoveItem(i);
         ch = TRUE;
     }
     return ch;
-}
-
-static int TraySectionStart(void) {
-    for (int i = 0; i < nItems; i++)
-        if (items[i].type == T_TRAY || (items[i].temp && items[i].type == T_SEP && items[i].appmode == TRAY_SEP)) return i;
-    return nItems;
-}
-
-static BOOL SyncTrayApps(void) {
-    RefreshTrayApps();
-    BOOL changed = FALSE;
-    for (int i = nItems - 1; i >= 0; i--) {
-        if (items[i].type != T_TRAY) continue;
-        int at = TrayAppIndex(items[i].path);
-        if (at < 0 || !TrayProcessAlive(&g_trayApps[at])) { RemoveItem(i); changed = TRUE; }
-        else items[i].hwnd = g_trayApps[at].hwnd;
-    }
-    for (int k = 0; k < g_ntrayApps; k++) {
-        TrayApp *a = &g_trayApps[k];
-        if (!TrayProcessAlive(a)) continue;
-        BOOL have = FALSE;
-        for (int i = 0; i < nItems; i++) if (items[i].type == T_TRAY && !lstrcmpiW(items[i].path, a->exe)) have = TRUE;
-        if (have) continue;
-        BOOL divider = TraySectionStart() < nItems;
-        if (nItems + (divider ? 1 : 2) > MAXI) break;
-        if (!divider) { Item sp; FillItem(&sp, T_SEP, TRAY_SEP, L"", L"", NULL); InsertItemStruct(nItems, &sp, TRUE); }
-        Item it;
-        FillItem(&it, T_TRAY, 0, a->name, a->exe, NULL);
-        lstrcpynW(it.target, a->exe, MAX_PATH);
-        it.hwnd = a->hwnd;
-        it.running = TRUE;
-        InsertItemStruct(nItems, &it, TRUE);
-        changed = TRUE;
-    }
-    BOOL any = FALSE;
-    for (int i = 0; i < nItems; i++) if (items[i].type == T_TRAY) any = TRUE;
-    if (!any) for (int i = nItems - 1; i >= 0; i--)
-        if (items[i].temp && items[i].type == T_SEP && items[i].appmode == TRAY_SEP) { RemoveItem(i); changed = TRUE; }
-    return changed;
 }
 
 /* separate display: one dock icon per open Word / Excel / PowerPoint document and per Explorer window */
@@ -3045,8 +3245,8 @@ static BOOL SyncWin(ScanCtx *c) {
         if (have || nItems + 2 > MAXI) continue;
         BOOL hasSec = FALSE;
         for (int i = 0; i < nItems; i++) if (items[i].temp && items[i].type == T_SEP && items[i].appmode == 9) hasSec = TRUE;
-        if (!hasSec) { Item sp; FillItem(&sp, T_SEP, 9, L"", L"", NULL); InsertItemStruct(TraySectionStart(), &sp, TRUE); ch = TRUE; }   /* its own section, behind its own divider */
-        int pos = TraySectionStart();
+        if (!hasSec) { Item sp; FillItem(&sp, T_SEP, 9, L"", L"", NULL); InsertItemStruct(nItems, &sp, TRUE); ch = TRUE; }   /* its own section, behind its own divider */
+        int pos = nItems;
         for (int i = nItems - 1; i >= 0; i--) if (items[i].type == T_WIN && !lstrcmpiW(items[i].target, c->win[k].exe)) { pos = i + 1; break; }   /* same app: keep together */
         Item it;
         FillItem(&it, T_WIN, 0, c->win[k].title, c->win[k].exe, NULL);
@@ -3063,8 +3263,10 @@ static BOOL SyncWin(ScanCtx *c) {
 static void ScanRunning(void) {
     ScanCtx c;
     ZeroMemory(&c, sizeof c);
+    g_nScanApp = 0;
+    SnapPurge();   /* drop minimise snapshots of windows that were restored some other way */
     BindTick();
-    if (cfg.dots || cfg.showRunning || cfg.minAnim || cfg.multiMode) EnumWindows(ScanProc, (LPARAM)&c);
+    if (cfg.dots || cfg.showRunning || MinAnimActive() || cfg.multiMode) EnumWindows(ScanProc, (LPARAM)&c);
     BOOL ch = FALSE;
     for (int i = 0; i < nItems; i++) {   /* running flags first: the lists below shift item indexes */
         if (items[i].temp) continue;
@@ -3072,7 +3274,6 @@ static void ScanRunning(void) {
     }
     if (SyncTemp(&c)) ch = TRUE;
     if (SyncWin(&c)) ch = TRUE;
-    if (g_ntrayApps && SyncTrayApps()) ch = TRUE;
     for (int i = 0; i < nItems; i++) if (items[i].temp && !items[i].running) { items[i].running = TRUE; ch = TRUE; }
     for (int i = 0; i < nItems; i++)
         if (items[i].type == T_TRASH) {
@@ -3104,10 +3305,526 @@ static BOOL CALLBACK ActProc(HWND h, LPARAM lp) {
     c->done = TRUE;
     return FALSE;
 }
+/* WeChat tray support: distinguish the real chat frame from notification / helper windows.
+   Current WeChat builds may launch WeChat.exe but host the actual UI in Weixin.exe. */
+static BOOL IsWeChatExeName(const WCHAR *name) {
+    const WCHAR *base = PathFindFileNameW(name ? name : L"");
+    return !lstrcmpiW(base, L"WeChat.exe") || !lstrcmpiW(base, L"Weixin.exe");
+}
+static BOOL IsQQExeName(const WCHAR *name) {
+    const WCHAR *base = PathFindFileNameW(name ? name : L"");
+    return !lstrcmpiW(base, L"QQ.exe") || !lstrcmpiW(base, L"QQNT.exe") || !lstrcmpiW(base, L"TIM.exe");
+}
+/* 点击 QQ 图标不能去匹配微信窗口：按“应用家族”严格匹配 */
+static BOOL SameAppFamily(const WCHAR *itemExe, const WCHAR *winExe) {
+    const WCHAR *a = PathFindFileNameW(itemExe ? itemExe : L"");
+    const WCHAR *b = PathFindFileNameW(winExe ? winExe : L"");
+    if (IsWeChatExeName(a)) return IsWeChatExeName(b);
+    if (IsQQExeName(a)) return IsQQExeName(b);
+    return !lstrcmpiW(a, b);
+}
+typedef struct { const Item *it; HWND best; long long bestArea; int bestScore; WCHAR base[MAX_PATH]; } WeChatRestoreCtx;
+static BOOL CALLBACK WeChatRestoreEnum(HWND h, LPARAM lp) {
+    WeChatRestoreCtx *c = (WeChatRestoreCtx *)lp;
+    WCHAR cls[128] = L"", title[256] = L"";
+    if (!h || h == g_hwnd || h == g_hset || h == g_sb || h == g_lpWnd ||
+        !IsWindow(h) || IsTrayMessageSink(h) || !GetClassNameW(h, cls, 128)) return TRUE;
+    if (StrStrIW(cls, L"TrayIcon") || StrStrIW(cls, L"MessageWindow")) return TRUE;
+    if (GetWindow(h, GW_OWNER) || (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    /* The launcher and UI are separate processes in some releases. Match the WeChat process family,
+       not only the shortcut's exact EXE path; never select an empty-title notification surface. */
+    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+    if (!pid) return TRUE;
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!ph) return TRUE;
+    WCHAR exe[MAX_PATH] = L""; DWORD n = MAX_PATH;
+    BOOL got = QueryFullProcessImageNameW(ph, 0, exe, &n);
+    CloseHandle(ph);
+    if (!got || !SameAppFamily(c->base, exe)) return TRUE;
+    GetWindowTextW(h, title, 256);
+    LONG style = GetWindowLongW(h, GWL_STYLE);
+    BOOL knownClass = !lstrcmpiW(cls, L"WeChatMainWndForPC") ||
+                      !lstrcmpiW(cls, L"WeixinMainWndForPC");
+    if (!title[0] && !knownClass) return TRUE;
+    if (!knownClass && (StrStrIW(cls, L"Login") || StrStrIW(cls, L"Splash") || StrStrIW(cls, L"Loading"))) return TRUE;
+    if (!knownClass && (StrStrIW(title, L"登录") || StrStrIW(title, L"Login") || StrStrIW(title, L"二维码"))) return TRUE;
+    if (!(style & WS_CAPTION) && !knownClass) return TRUE;
+    RECT wr = {0};
+    if (!GetWindowRect(h, &wr)) return TRUE;
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    if (ww < 360 || wh < 240 || ww > 10000 || wh > 8000) return TRUE;
+    long long area = (long long)ww * wh;
+    int score = 0;
+    if (knownClass) score += 2000;
+    if (!knownClass && StrStrIW(cls, L"QWindowIcon")) score += 900;   /* Qt 版微信/企业微信的主框架 */
+    if (!lstrcmpiW(PathFindFileNameW(exe), L"Weixin.exe")) score += 250; /* UI host in launcher/UI split builds */
+    if (title[0]) score += 200;
+    if (style & WS_CAPTION) score += 50;
+    if (IsWindowVisible(h)) score += 40;
+    if (IsIconic(h)) score += 30;
+    if (score > c->bestScore || (score == c->bestScore && area > c->bestArea)) {
+        c->best = h; c->bestScore = score; c->bestArea = area;
+    }
+    return TRUE;
+}
+static BOOL IsWeChatItem(const Item *it) {
+    if (!it) return FALSE;
+    const WCHAR *exe = it->target[0] ? it->target : it->path;
+    return exe[0] && (IsWeChatExeName(exe) || IsQQExeName(exe));
+}
+
+/* 微信/QQ 在托盘状态下被外部 ShowWindow 显示后，窗口会“能看见但点不动”，
+   因为它们内部仍认为自己在后台。真正等价于用户操作的方式是点它的托盘图标：
+   先查图标屏幕矩形（Shell_NotifyIconGetRect），再发一次真实的鼠标左键单击。 */
+typedef struct { const WCHAR *exe; HWND sink; } TraySinkCtx;
+static BOOL CALLBACK TraySinkProc(HWND h, LPARAM lp) {
+    TraySinkCtx *c = (TraySinkCtx *)lp;
+    WCHAR cls[128], title[256], exe[MAX_PATH];
+    if (!h || h == g_hwnd || !GetClassNameW(h, cls, 128)) return TRUE;
+    if (!StrStrIW(cls, L"TrayIcon") && !StrStrIW(cls, L"MessageWindow") && !StrStrIW(cls, L"Tray")) return TRUE;
+    if (!ExeOfWindow(h, exe) || !SameAppFamily(c->exe, exe)) return TRUE;
+    GetWindowTextW(h, title, 256);
+    if (!c->sink) c->sink = h;
+    return TRUE;
+}
+typedef struct { const WCHAR *exe; BOOL any; } VisCtx;
+static BOOL CALLBACK VisProc(HWND h, LPARAM lp) {
+    VisCtx *c = (VisCtx *)lp;
+    WCHAR exe[MAX_PATH];
+    if (!h || !IsWindowVisible(h) || !ExeOfWindow(h, exe) || lstrcmpiW(exe, c->exe)) return TRUE;
+    if (GetWindowTextLengthW(h) > 0) c->any = TRUE;
+    return TRUE;
+}
+static BOOL AnyVisibleWindowOfExe(const WCHAR *exe) {
+    VisCtx c = { exe, FALSE };
+    EnumWindows(VisProc, (LPARAM)&c);
+    return c.any;
+}
+static BOOL WakeViaTrayIcon(const Item *it) {
+    if (!it) return FALSE;
+    const WCHAR *exe = it->target[0] ? it->target : it->path;
+    if (!exe || !exe[0]) return FALSE;
+    TraySinkCtx c = { exe, NULL };
+    EnumWindows(TraySinkProc, (LPARAM)&c);
+    if (!c.sink) return FALSE;
+    /* 不移动真实光标：直接向托盘回调窗口投递 Shell_NotifyIcon 的等价消息。
+       消息号因程序而异，这里按常见范围探测（WM_USER+1..64 / WM_APP+1..64），
+       命中后应用会走它自己的唤出流程，窗口才是真正可交互的。 */
+    static const UINT kBase[2] = { WM_USER, WM_APP };
+    static const LPARAM kAct[2] = { WM_LBUTTONUP, WM_LBUTTONDBLCLK };
+    for (int b = 0; b < 2; b++) {
+        for (int k = 1; k <= 16; k++) {
+            for (UINT id = 0; id <= 2; id++) {
+                for (int a = 0; a < 2; a++) {
+                    PostMessageW(c.sink, kBase[b] + k, (WPARAM)id, kAct[a]);
+                    Sleep(6);
+                    if (AnyVisibleWindowOfExe(exe)) return TRUE;
+                }
+            }
+        }
+    }
+    return FALSE;
+}
+
+
+/* ---------- 通过 UI Automation 调用任务栏托盘按钮（等价点击，不移动光标） ---------- */
+static BOOL UiaNamesMatch(const WCHAR *name, const WCHAR *const *cands, int n) {
+    if (!name || !name[0]) return FALSE;
+    for (int i = 0; i < n; i++) if (cands[i] && StrStrIW(name, cands[i])) return TRUE;
+    return FALSE;
+}
+/* ---- 用 Shell_NotifyIconGetRect 直接定位微信/QQ 的托盘图标矩形 ----
+   这是系统提供的官方接口：只要图标属于该进程，就能拿到它的屏幕坐标（含溢出区）。
+   比枚举任务栏按钮可靠得多，也不会误点到任务栏上的 Word 等应用按钮。 */
+typedef struct { const WCHAR *exe; HWND list[256]; int n; } TrayOwnerCtx;
+static void TrayOwnerAdd(TrayOwnerCtx *c, HWND h) {
+    WCHAR ex[MAX_PATH];
+    if (!h || c->n >= 256) return;
+    if (!ExeOfWindow(h, ex) || !SameAppFamily(c->exe, ex)) return;
+    for (int i = 0; i < c->n; i++) if (c->list[i] == h) return;
+    c->list[c->n++] = h;
+}
+static BOOL CALLBACK TrayOwnerProc(HWND h, LPARAM lp) {
+    TrayOwnerCtx *c = (TrayOwnerCtx *)lp;
+    TrayOwnerAdd(c, h);
+    return TRUE;
+}
+static BOOL CALLBACK TrayChildProc(HWND h, LPARAM lp) { TrayOwnerAdd((TrayOwnerCtx *)lp, h); return TRUE; }
+static BOOL FindTrayIconRect(const WCHAR *exe, RECT *out) {
+    typedef HRESULT (WINAPI *PFN_GETRECT)(const NOTIFYICONIDENTIFIER *, RECT *);
+    HMODULE sh = GetModuleHandleW(L"shell32.dll");
+    PFN_GETRECT fn = sh ? (PFN_GETRECT)GetProcAddress(sh, "Shell_NotifyIconGetRect") : NULL;
+    if (!fn) return FALSE;
+    TrayOwnerCtx c; ZeroMemory(&c, sizeof c); c.exe = exe;
+    EnumWindows(TrayOwnerProc, (LPARAM)&c);
+    for (int i = 0; i < c.n; i++) EnumChildWindows(c.list[i], TrayChildProc, (LPARAM)&c);
+    for (int i = 0; i < c.n; i++) {
+        for (UINT uid = 0; uid < 64; uid++) {
+            NOTIFYICONIDENTIFIER nid; ZeroMemory(&nid, sizeof nid);
+            nid.cbSize = sizeof nid; nid.hWnd = c.list[i]; nid.uID = uid;
+            RECT r;
+            if (SUCCEEDED(fn(&nid, &r)) && r.right - r.left >= 8 && r.bottom - r.top >= 8 &&
+                r.left > -20000 && r.top > -20000) {
+                *out = r;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+static void ClickScreenRect(const RECT *r) {
+    POINT old; GetCursorPos(&old);
+    SetCursorPos((r->left + r->right) / 2, (r->top + r->bottom) / 2);
+    Sleep(50);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    Sleep(40);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    Sleep(80);
+    SetCursorPos(old.x, old.y);
+}
+
+static BOOL UiaRealClickNamed(HWND root, const WCHAR *const *cands, int n) {
+    BOOL clicked = FALSE;
+    HRESULT hrInit = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IUIAutomation *uia = NULL;
+    if (!root) root = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (SUCCEEDED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&uia)) && uia) {
+        IUIAutomationElement *bar = NULL;
+        if (root) IUIAutomation_ElementFromHandle(uia, root, &bar);
+        if (bar) {
+            VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = UIA_ButtonControlTypeId;
+            IUIAutomationCondition *cond = NULL;
+            if (SUCCEEDED(IUIAutomation_CreatePropertyCondition(uia, UIA_ControlTypePropertyId, v, &cond)) && cond) {
+                IUIAutomationElementArray *arr = NULL;
+                if (SUCCEEDED(IUIAutomationElement_FindAll(bar, TreeScope_Descendants, cond, &arr)) && arr) {
+                    int cnt = 0;
+                    IUIAutomationElementArray_get_Length(arr, &cnt);
+                    for (int i = 0; i < cnt && !clicked; i++) {
+                        IUIAutomationElement *el = NULL;
+                        if (FAILED(IUIAutomationElementArray_GetElement(arr, i, &el)) || !el) continue;
+                        BSTR nm = NULL;
+                        if (SUCCEEDED(IUIAutomationElement_get_CurrentName(el, &nm)) && nm) {
+                            if (UiaNamesMatch(nm, cands, n)) {
+                                RECT br; ZeroMemory(&br, sizeof br);
+                                if (SUCCEEDED(IUIAutomationElement_get_CurrentBoundingRectangle(el, &br)) &&
+                                    br.right > br.left + 2 && br.bottom > br.top + 2) {
+                                    POINT old; GetCursorPos(&old);
+                                    SetCursorPos((br.left + br.right) / 2, (br.top + br.bottom) / 2);
+                                    Sleep(50);
+                                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                                    Sleep(40);
+                                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                                    Sleep(80);
+                                    SetCursorPos(old.x, old.y);
+                                    clicked = TRUE;
+                                }
+                            }
+                            SysFreeString(nm);
+                        }
+                        IUIAutomationElement_Release(el);
+                    }
+                    IUIAutomationElementArray_Release(arr);
+                }
+                IUIAutomationCondition_Release(cond);
+            }
+            IUIAutomationElement_Release(bar);
+        }
+        IUIAutomation_Release(uia);
+    }
+    if (hrInit == S_OK || hrInit == S_FALSE) CoUninitialize();
+    return clicked;
+}
+static BOOL OpenOverflowAndClick(const WCHAR *const *cands, int n) {
+    const WCHAR *chev[] = { L"显示隐藏的图标", L"Show hidden icons", L"Hidden icons", L"隐藏的图标", L"通知区域" };
+    if (!UiaRealClickNamed(FindWindowW(L"Shell_TrayWnd", NULL), chev, 5)) return FALSE;
+    Sleep(400);
+    const WCHAR *cls[] = { L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow" };
+    for (int i = 0; i < 2; i++) {
+        HWND ov = FindWindowW(cls[i], NULL);
+        if (ov && UiaRealClickNamed(ov, cands, n)) {
+            keybd_event(VK_ESCAPE, 0, 0, 0); keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, 0);
+            return TRUE;
+        }
+    }
+    keybd_event(VK_ESCAPE, 0, 0, 0); keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, 0);
+    return FALSE;
+}
+
+static BOOL UiaInvokeTrayButton(const WCHAR *const *cands, int n) {
+    BOOL done = FALSE;
+    HRESULT hrInit = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IUIAutomation *uia = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&uia)) && uia) {
+        IUIAutomationElement *bar = NULL;
+        HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+        if (tray) IUIAutomation_ElementFromHandle(uia, tray, &bar);
+        if (bar) {
+            VARIANT v;
+            VariantInit(&v);
+            v.vt = VT_I4;
+            v.lVal = UIA_ButtonControlTypeId;
+            IUIAutomationCondition *cond = NULL;
+            if (SUCCEEDED(IUIAutomation_CreatePropertyCondition(uia, UIA_ControlTypePropertyId, v, &cond)) && cond) {
+                IUIAutomationElementArray *arr = NULL;
+                if (SUCCEEDED(IUIAutomationElement_FindAll(bar, TreeScope_Descendants, cond, &arr)) && arr) {
+                    int cnt = 0;
+                    IUIAutomationElementArray_get_Length(arr, &cnt);
+                    for (int i = 0; i < cnt && !done; i++) {
+                        IUIAutomationElement *el = NULL;
+                        if (FAILED(IUIAutomationElementArray_GetElement(arr, i, &el)) || !el) continue;
+                        BSTR nm = NULL;
+                        if (SUCCEEDED(IUIAutomationElement_get_CurrentName(el, &nm)) && nm) {
+                            if (UiaNamesMatch(nm, cands, n)) {
+                                IUIAutomationInvokePattern *inv = NULL;
+                                if (SUCCEEDED(IUIAutomationElement_GetCurrentPatternAs(el, UIA_InvokePatternId,
+                                        &IID_IUIAutomationInvokePattern, (void **)&inv)) && inv) {
+                                    done = SUCCEEDED(IUIAutomationInvokePattern_Invoke(inv));
+                                    IUIAutomationInvokePattern_Release(inv);
+                                }
+                                if (!done) {   /* 没有 Invoke：退回 LegacyIAccessible 的默认动作 */
+                                    IUIAutomationLegacyIAccessiblePattern *lg = NULL;
+                                    if (SUCCEEDED(IUIAutomationElement_GetCurrentPatternAs(el, UIA_LegacyIAccessiblePatternId,
+                                            &IID_IUIAutomationLegacyIAccessiblePattern, (void **)&lg)) && lg) {
+                                        done = SUCCEEDED(IUIAutomationLegacyIAccessiblePattern_DoDefaultAction(lg));
+                                        IUIAutomationLegacyIAccessiblePattern_Release(lg);
+                                    }
+                                }
+                            }
+                            SysFreeString(nm);
+                        }
+                        IUIAutomationElement_Release(el);
+                    }
+                    IUIAutomationElementArray_Release(arr);
+                }
+                IUIAutomationCondition_Release(cond);
+            }
+            IUIAutomationElement_Release(bar);
+        }
+        IUIAutomation_Release(uia);
+    }
+    if (hrInit == S_OK || hrInit == S_FALSE) CoUninitialize();
+    return done;
+}
+
+
+/* ---------- 异步唤醒（不阻塞 Dock 的 UI 线程） ---------- */
+typedef struct { WCHAR exe[MAX_PATH]; } WakeJob;
+typedef struct { const WCHAR *exe; HWND best; DWORD bestArea; } WakeCand;
+static BOOL CALLBACK WakeCandProc(HWND h, LPARAM lp) {
+    WakeCand *c = (WakeCand *)lp;
+    WCHAR cls[128], exe[MAX_PATH];
+    if (!h || h == g_hwnd || h == g_hset || h == g_sb || h == g_lpWnd || IsTrayMessageSink(h)) return TRUE;
+    if (!GetClassNameW(h, cls, 128)) return TRUE;
+    if (StrStrIW(cls, L"TrayIcon") || StrStrIW(cls, L"MessageWindow")) return TRUE;
+    if (!ExeOfWindow(h, exe) || !SameAppFamily(c->exe, exe)) return TRUE;
+    if (GetWindow(h, GW_OWNER) || (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    RECT r;
+    if (!GetWindowRect(h, &r)) return TRUE;
+    DWORD area = (DWORD)(r.right - r.left) * (DWORD)(r.bottom - r.top);
+    if (area > c->bestArea) { c->bestArea = area; c->best = h; }
+    return TRUE;
+}
+static BOOL AnyVisibleOfFamily(const WCHAR *exe) {
+    VisCtx c = { exe, FALSE };
+    EnumWindows(VisProc, (LPARAM)&c);
+    return c.any;
+}
+
+
+
+static DWORD WINAPI WakeThreadProc(LPVOID pv) {
+    WakeJob *j = (WakeJob *)pv;
+    const WCHAR *wx[] = { L"微信", L"WeChat", L"Weixin" };
+    const WCHAR *qq[] = { L"QQ", L"TIM" };
+    BOOL isWx = IsWeChatExeName(j->exe);
+    const WCHAR *const *cands = isWx ? wx : qq;
+    int nc = isWx ? 3 : 2;
+    /* 1) UIA 调用（Invoke / Legacy） */
+    /* 0) 最可靠：系统接口直接拿到托盘图标屏幕矩形，按用户手点托盘的方式点击 */
+    {
+        RECT tr;
+        if (FindTrayIconRect(j->exe, &tr)) {
+            ClickScreenRect(&tr);
+            for (int i = 0; i < 30; i++) { Sleep(80); if (AnyVisibleOfFamily(j->exe)) break; }
+        }
+    }
+    if (!AnyVisibleOfFamily(j->exe)) UiaInvokeTrayButton(cands, nc);
+    for (int i = 0; i < 10; i++) { Sleep(60); if (AnyVisibleOfFamily(j->exe)) break; }
+    /* 2) Invoke 常被实现成空操作：直接对托盘按钮矩形做真实鼠标点击 */
+    if (!AnyVisibleOfFamily(j->exe)) {
+        RECT tr;
+        if (FindTrayIconRect(j->exe, &tr)) ClickScreenRect(&tr);
+        for (int i = 0; i < 20; i++) { Sleep(80); if (AnyVisibleOfFamily(j->exe)) break; }
+    }
+    /* 3) 图标可能在“隐藏的图标”溢出区 */
+    if (!AnyVisibleOfFamily(j->exe)) {
+        OpenOverflowAndClick(cands, nc);
+        for (int i = 0; i < 20; i++) { Sleep(80); if (AnyVisibleOfFamily(j->exe)) break; }
+    }
+    /* 4) 微信还有全局热键（默认 Ctrl+Alt+W），走它自己的“打开主窗口”流程 */
+    if (!AnyVisibleOfFamily(j->exe) && isWx) {
+        keybd_event(VK_CONTROL, 0, 0, 0);
+        keybd_event(VK_MENU, 0, 0, 0);
+        keybd_event('W', 0, 0, 0);
+        keybd_event('W', 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+        for (int i = 0; i < 25; i++) { Sleep(80); if (AnyVisibleOfFamily(j->exe)) break; }
+    }
+    /* 成功：只置前，绝不 ShowWindow 隐藏窗口（那会得到冻结贴图） */
+    if (AnyVisibleOfFamily(j->exe)) {
+        WakeCand c = { j->exe, NULL, 0 };
+        EnumWindows(WakeCandProc, (LPARAM)&c);
+        if (c.best) {
+            SetForegroundWindow(c.best);
+            SetActiveWindow(c.best);
+            SetFocus(c.best);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, j);
+    return 0;
+}
+static BOOL StartWakeAsync(const Item *it) {
+    if (!it) return FALSE;
+    const WCHAR *exe = it->target[0] ? it->target : it->path;
+    if (!exe || !exe[0]) return FALSE;
+    if (AnyVisibleOfFamily(exe)) return FALSE;   /* 已有可见窗口：走普通切换逻辑 */
+    WakeJob *j = (WakeJob *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(WakeJob));
+    if (!j) return FALSE;
+    lstrcpynW(j->exe, exe, MAX_PATH);
+    HANDLE th = CreateThread(NULL, 0, WakeThreadProc, j, 0, NULL);
+    if (!th) { HeapFree(GetProcessHeap(), 0, j); return FALSE; }
+    CloseHandle(th);
+    return TRUE;
+}
+
+static BOOL RestoreWeChatTrayFrame(const Item *it) {
+    if (!IsWeChatItem(it)) return FALSE;
+    WeChatRestoreCtx c;
+    ZeroMemory(&c, sizeof c);
+    c.it = it; c.bestScore = -1; c.bestArea = -1;
+    lstrcpynW(c.base, PathFindFileNameW(it->target[0] ? it->target : it->path), MAX_PATH);
+    EnumWindows(WeChatRestoreEnum, (LPARAM)&c);
+    if (!c.best || !IsWindow(c.best)) return FALSE;
+    /* 优先用“点托盘图标”的方式唤醒：微信/QQ 只有走这条路径窗口才真正可交互 */
+    if (WakeViaTrayIcon(it)) {
+        for (int wait = 0; wait < 10; wait++) {
+            Sleep(60);
+            if (IsWindowVisible(c.best)) break;
+        }
+        if (IsWindowVisible(c.best)) { SetForegroundWindow(c.best); return TRUE; }
+    }
+    ShowWindow(c.best, IsIconic(c.best) ? SW_RESTORE : SW_SHOW);
+    {   /* 让窗口相信自己是前台：某些 Qt/Qt 风格窗口不认外部 ShowWindow，会丢弃输入 */
+        DWORD pid = 0, tid = GetWindowThreadProcessId(c.best, &pid);
+        DWORD me = GetCurrentThreadId();
+        BOOL att = (tid && tid != me) ? AttachThreadInput(me, tid, TRUE) : FALSE;
+        EnableWindow(c.best, TRUE);
+        SetForegroundWindow(c.best);
+        SetActiveWindow(c.best);
+        SetFocus(c.best);
+        PostMessageW(c.best, WM_ACTIVATEAPP, TRUE, 0);
+        PostMessageW(c.best, WM_NCACTIVATE, TRUE, 0);
+        PostMessageW(c.best, WM_ACTIVATE, MAKEWPARAM(WA_ACTIVE, 0), 0);
+        PostMessageW(c.best, WM_SETFOCUS, 0, 0);
+        if (att) AttachThreadInput(me, tid, FALSE);
+    }
+    SetForegroundWindow(c.best);
+    return TRUE;
+}
+static BOOL WeChatProcessAlreadyRunning(const Item *it) {
+    if (!IsWeChatItem(it)) return FALSE;
+    ProcSnap();
+    for (int i = 0; i < g_nps; i++) if (IsWeChatExeName(g_ps[i].name)) return TRUE;
+    return FALSE;
+}
+
+/* ---------------- 启动台搜索引擎 ---------------- */
+#define MAX_ENG 24
+typedef struct { WCHAR name[40]; WCHAR url[512]; DWORD color; int on; int browser; } SrchEng;
+static SrchEng g_eng[MAX_ENG];
+static int g_neng;
+static void SrchEngDefaults(void) {
+    struct { const WCHAR *n, *u; DWORD c; } d[] = {
+        { L"Bing",      L"https://www.bing.com/search?q=%s",        0x66B4F0F7 },
+        { L"百度",      L"https://www.baidu.com/s?wd=%s",           0x66B43C1E },
+        { L"Google",    L"https://www.google.com/search?q=%s",      0x6648A0F0 },
+        { L"Yandex",    L"https://yandex.com/search/?text=%s",      0x663F2626 },
+        { L"DuckDuckGo",L"https://duckduckgo.com/?q=%s",            0x6640A0DE },
+        { L"Yahoo",     L"https://search.yahoo.com/search?p=%s",    0x66701F9A },
+        { L"搜狗",      L"https://www.sogou.com/web?query=%s",      0x66408CD6 },
+        { L"360 搜索",  L"https://www.so.com/s?q=%s",               0x6666C04A },
+        { L"Ecosia",    L"https://www.ecosia.org/search?q=%s",      0x66206B3A },
+        { L"Bilibili",  L"https://search.bilibili.com/all?keyword=%s", 0x66A0A0F0 },
+        { L"GitHub",    L"https://github.com/search?q=%s",          0x66242424 },
+        { L"知网",      L"https://kns.cnki.net/kns8s/defaultresult/index?kw=%s", 0x662B5AA6 },
+        { L"YouTube",   L"https://www.youtube.com/results?search_query=%s", 0x662424B4 },
+    };
+    g_neng = 0;
+    for (int i = 0; i < (int)(sizeof d / sizeof d[0]) && i < MAX_ENG; i++) {
+        SrchEng *e = &g_eng[g_neng++];
+        lstrcpynW(e->name, d[i].n, 40);
+        lstrcpynW(e->url, d[i].u, 512);
+        e->color = d[i].c; e->on = 1; e->browser = 0;
+    }
+}
+static void SrchEngLoad(void) {
+    SrchEngDefaults();
+    int n = (int)GetPrivateProfileIntW(L"SearchEngines", L"Count", 0, g_ini);
+    if (n <= 0) return;
+    if (n > MAX_ENG) n = MAX_ENG;
+    int out = 0;
+    for (int i = 0; i < n; i++) {
+        SrchEng e;
+        WCHAR key[32];
+        ZeroMemory(&e, sizeof e);
+        wsprintfW(key, L"Name%d", i); GetPrivateProfileStringW(L"SearchEngines", key, L"", e.name, 40, g_ini);
+        wsprintfW(key, L"Url%d", i); GetPrivateProfileStringW(L"SearchEngines", key, L"", e.url, 512, g_ini);
+        wsprintfW(key, L"Color%d", i); e.color = (DWORD)GetPrivateProfileIntW(L"SearchEngines", key, 0x66242424, g_ini);
+        wsprintfW(key, L"On%d", i); e.on = (int)GetPrivateProfileIntW(L"SearchEngines", key, 1, g_ini);
+        wsprintfW(key, L"Browser%d", i); e.browser = (int)GetPrivateProfileIntW(L"SearchEngines", key, 0, g_ini);
+        if (!e.name[0] || !e.url[0]) continue;
+        g_eng[out++] = e;
+    }
+    if (out > 0) g_neng = out;
+}
+static void SrchEngSave(void) {
+    WritePrivateProfileStringW(L"SearchEngines", NULL, NULL, g_ini);
+    WCHAR t[32];
+    wsprintfW(t, L"%d", g_neng);
+    WritePrivateProfileStringW(L"SearchEngines", L"Count", t, g_ini);
+    for (int i = 0; i < g_neng; i++) {
+        WCHAR key[32];
+        wsprintfW(key, L"Name%d", i); WritePrivateProfileStringW(L"SearchEngines", key, g_eng[i].name, g_ini);
+        wsprintfW(key, L"Url%d", i); WritePrivateProfileStringW(L"SearchEngines", key, g_eng[i].url, g_ini);
+        wsprintfW(key, L"Color%d", i); wsprintfW(t, L"%u", (unsigned)g_eng[i].color); WritePrivateProfileStringW(L"SearchEngines", key, t, g_ini);
+        wsprintfW(key, L"On%d", i); wsprintfW(t, L"%d", g_eng[i].on); WritePrivateProfileStringW(L"SearchEngines", key, t, g_ini);
+        wsprintfW(key, L"Browser%d", i); wsprintfW(t, L"%d", g_eng[i].browser); WritePrivateProfileStringW(L"SearchEngines", key, t, g_ini);
+    }
+}
+static void SrchEngQueueG(const WCHAR *q, int sel) {
+    if (!q || !q[0] || g_neng <= 0) return;
+    int idx = -1;
+    if (sel >= 0 && sel < g_neng && g_eng[sel].on) idx = sel;
+    if (idx < 0) for (int i = 0; i < g_neng; i++) if (g_eng[i].on) { idx = i; break; }
+    if (idx < 0) return;
+    WCHAR url[1024];
+    const WCHAR *tpl = g_eng[idx].url, *pct = StrStrIW(tpl, L"%s");
+    if (pct) {
+        int pre = (int)(pct - tpl);
+        lstrcpynW(url, tpl, pre + 1);
+        lstrcatW(url, q);
+        lstrcatW(url, pct + 2);
+    } else lstrcpynW(url, tpl, 1024);
+    const WCHAR *br = g_eng[idx].browser == 1 ? L"msedge.exe" : g_eng[idx].browser == 2 ? L"chrome.exe" : g_eng[idx].browser == 3 ? L"firefox.exe" : NULL;
+    if (!br || (INT_PTR)ShellExecuteW(NULL, L"open", br, url, NULL, SW_SHOWNORMAL) <= 32)
+        ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+}
 static BOOL ActivateItem(const Item *it, BOOL close) {   /* bring every window of the item to front / close them */
     ActCtx c = { it, 0, it->type == T_URL, close, FALSE };
     if (c.isUrl) c.key = ItemKey(it);
     EnumWindows(ActProc, (LPARAM)&c);
+    if (!c.done && !close && !c.isUrl) c.done = RestoreWeChatTrayFrame(it);
     return c.done;
 }
 
@@ -3146,9 +3863,15 @@ static BOOL ShellChromeClass(const WCHAR *cls) {
     return FALSE;
 }
 typedef struct { const Item *it; HWND best; DWORD bestArea; } HiddenCtx;
+/* Windows 资源管理器的“文件资源管理器”系统图标：没有可见窗口时应当新开一个文件夹窗口，
+   而不是去显示 explorer.exe 里那些内部隐藏窗（如 MS_WebcheckMonitor）。 */
+static BOOL IsShellExplorerExe(const WCHAR *path) {
+    const WCHAR *base = PathFindFileNameW(path ? path : L"");
+    return !lstrcmpiW(base, L"explorer.exe");
+}
 static BOOL CALLBACK HiddenProc(HWND h, LPARAM lp) {
     HiddenCtx *c = (HiddenCtx *)lp;
-    if (!h || h == g_hwnd || h == g_hset || h == g_sb || h == g_lpWnd) return TRUE;
+    if (!h || h == g_hwnd || h == g_hset || h == g_sb || h == g_lpWnd || IsTrayMessageSink(h)) return TRUE;
     LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
     if (ex & WS_EX_TOOLWINDOW) return TRUE;
     if (GetWindow(h, GW_OWNER)) return TRUE;
@@ -3156,7 +3879,12 @@ static BOOL CALLBACK HiddenProc(HWND h, LPARAM lp) {
     if (!GetClassNameW(h, cls, 64)) return TRUE;
     if (ShellChromeClass(cls)) return TRUE;
     WCHAR title[256];
-    if (GetWindowTextW(h, title, 256) <= 0) return TRUE;
+    GetWindowTextW(h, title, 256); /* titles are mutable (media track changes) and may be blank while tray-resident */
+    if (!title[0]) {   /* 空标题的顶层窗口通常是浏览器/工具的隐藏辅助窗，显示出来就是一块黑色空窗 */
+        WCHAR exe0[MAX_PATH];
+        if (ExeOfWindow(h, exe0) && IsBrowserExe(exe0)) return TRUE;
+    }
+    if (StrStrIW(cls, L"Webcheck") || StrStrIW(title, L"Webcheck")) return TRUE;   /* explorer 的 WebDAV 监视窗，不是文件夹窗口 */
     RECT r;
     if (!GetWindowRect(h, &r)) return TRUE;
     int w = r.right - r.left, hh = r.bottom - r.top;
@@ -3178,7 +3906,7 @@ static BOOL RevealHiddenWindow(const Item *it) {
     EnumWindows(HiddenProc, (LPARAM)&c);
     if (!c.best || !IsWindow(c.best)) return FALSE;
     if (IsIconic(c.best)) ShowWindow(c.best, SW_RESTORE);
-    else ShowWindow(c.best, SW_SHOWNORMAL);
+    else ShowWindow(c.best, SW_SHOW);
     SetForegroundWindow(c.best);
     return TRUE;
 }
@@ -3268,13 +3996,12 @@ static int FullscreenKind(void) {
     if (st & WS_CAPTION) return 0;             /* a maximised window keeps its caption: never a fullscreen app */
     return media ? 1 : 2;                      /* video / browser may peek, everything else must not */
 }
-static BOOL IsFullscreenForeground(void) { return FullscreenKind() != 0; }
 
 /* does any normal window cover the dock area? (smart hide) */
 typedef struct { RECT bar; BOOL hit; } OvCtx;
 static BOOL CALLBACK OvProc(HWND h, LPARAM lp) {
     OvCtx *c = (OvCtx *)lp;
-    if (h == g_hwnd || h == g_hset || h == g_pv || !IsWindowVisible(h) || IsIconic(h)) return TRUE;
+    if (h == g_hwnd || h == g_pv || !IsWindowVisible(h) || IsIconic(h)) return TRUE;
     if (GetWindowLongW(h, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
     if (GetWindow(h, GW_OWNER) || GetWindowTextLengthW(h) == 0) return TRUE;
     int cloaked = 0;
@@ -3349,14 +4076,16 @@ static void FsWatch(void) {
                 if (now - gFsEdgeTick < 260) peek = FALSE;
             } else gFsEdgeTick = 0;
         } else gFsEdgeTick = 0;
+        /* Optional strict fullscreen mode: pointer-edge movement never reveals the Dock. */
+        if (cfg.fsNoPeek && kind == 1) peek = FALSE;
         /* Ctrl+Alt+D summoned the dock: keep it out over the fullscreen app so it can actually be used */
         if (gSummonTick && now - gSummonTick < SUMMON_MS) peek = TRUE;
-        if (peek || (gFsPeek && (CursorNearDock(mp) || now - gFsNear < 900))) {
+        if (peek || (!cfg.fsNoPeek && gFsPeek && (CursorNearDock(mp) || now - gFsNear < 900))) {
             gFsNear = now;
             gFsPeek = TRUE;
             if (gFsTgt) {   /* slide back in for a moment */
                 gFsTgt = 0;
-                if (gFsHidden) { gFsHidden = FALSE; ShowWindow(g_hwnd, SW_SHOWNA); }
+                if (gFsHidden) { gFsHidden = FALSE; if (!cfg.sbOnly || !cfg.statusBar) ShowWindow(g_hwnd, SW_SHOWNA); }
                 UpdateGeometry();
                 SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 Kick();
@@ -3378,7 +4107,7 @@ static void FsWatch(void) {
     gFsEdgeTick = 0;
     if (gFsTgt) {
         gFsTgt = 0;
-        if (gFsHidden) { gFsHidden = FALSE; ShowWindow(g_hwnd, SW_SHOWNA); }
+        if (gFsHidden) { gFsHidden = FALSE; if (!cfg.sbOnly || !cfg.statusBar) ShowWindow(g_hwnd, SW_SHOWNA); }
         UpdateGeometry();            /* re-apply the app bar reservation, if the user asked for one */
         Kick();
     }
@@ -3416,7 +4145,7 @@ static void OpenUrlData(const WCHAR *url0, int appmode, const WCHAR *browser) {
     int b = cfg.browser;   /* 0 auto (Edge first), 1 Edge, 2 Chrome, 3 Firefox, 4 system default */
     if (browser[0] && lstrcmpiW(browser, L"default") != 0) {
         if (!lstrcmpiW(browser, L"edge")) b = 1; else if (!lstrcmpiW(browser, L"chrome")) b = 2; else if (!lstrcmpiW(browser, L"firefox")) b = 3;
-        else { lstrcpynW(exe, browser, MAX_PATH); b = -1; }
+        else { lstrcpynW(exe, browser, MAX_PATH); b = -1; if (!lstrcmpiW(PathFindFileNameW(exe), L"firefox.exe")) isFox = TRUE; }
     }
     if (b == 4 && !appmode) { ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL); return; }
     if (b == 4) b = 0;
@@ -3469,24 +4198,50 @@ static void LaunchAsync(const Item *it) {
     if (!QueueUserWorkItem(LaunchWork, j, WT_EXECUTELONGFUNCTION)) { LaunchData(j->type, j->appmode, j->path, j->args); HeapFree(GetProcessHeap(), 0, j); }
 }
 
-static void LaunchPtr(Item *it) { LaunchAsync(it); }
 
 static void LaunchItem(int i, BOOL force) {
     if (i < 0 || i >= nItems) return;
     LogEvent(L"dock-item-activate", (DWORD)i);
     Item *it = &items[i];
     if (it->type == T_SEP) return;
-    if (it->type == T_TRAY) { ActivateTrayApp(it); return; }
     if (it->type == T_WIN) { ToggleWindowItem(i); return; }
     if (it->type == T_GROUP) { if (GetTickCount() - g_popupClosedTick > 350) ShowGroup(i); return; }
     if (it->type == T_NOTE) { ShowNote(); return; }
     if (it->type == T_FILE && !lstrcmpW(it->path, L"mdock:launchpad")) { if (GetTickCount() - g_popupClosedTick > 350) ShowLaunchpad(); return; }
     if (it->type == T_FOLDER && cfg.folderFan && !force) { if (GetTickCount() - g_popupClosedTick > 350) ShowFan(i); return; }
+    if (it->type == T_FILE) LpRecentTouch(it->path, it->name);   /* feeds the recent row of the small launchpad */
+    /* A Dock click on WeChat is an activate-existing-window action, never a second process launch.
+       This is deliberately before click-toggle handling: repeated clicks must return to the live chat. */
+    if (!force && IsWeChatItem(it)) {
+        if (StartWakeAsync(it)) {   /* 托盘中的微信/QQ：UI 线程只负责派发，唤醒在后台线程完成 */
+            if (cfg.bounce) it->bounce = GetTickCount() | 1;
+            Kick();
+            return;
+        }
+        {   /* 已可见：继续走下面的“点击切换（最小化/恢复）”逻辑 */
+            const WCHAR *wx = it->target[0] ? it->target : it->path;
+            if (!AnyVisibleOfFamily(wx) && RestoreWeChatTrayFrame(it)) {
+                if (cfg.bounce) it->bounce = GetTickCount() | 1;
+                Kick();
+                return;
+            }
+            /* A live WeChat process without an enumerable main HWND must not be duplicated: doing so
+               can create the second-login/white-window symptom. Wait for its real frame instead. */
+            if (!AnyVisibleOfFamily(wx) && WeChatProcessAlreadyRunning(it)) {
+                /* 进程在但没有可见窗口：可能是未登录（只有后台进程）→ 启动一次，让登录窗出现 */
+                LaunchAsync(it);
+                SetTimer(g_hwnd, T_SCAN, 1200, NULL);
+                Kick();
+                return;
+            }
+        }
+    }
     if ((HasWinKey(it) || (it->type == T_URL && it->appmode)) && it->running && !force) {
         if (cfg.clickToggle) { if (ToggleApp(it)) return; }
         else if (ActivateItem(it, FALSE)) return;
     }
-    if ((HasWinKey(it) || (it->type == T_URL && it->appmode)) && !force && RevealHiddenWindow(it)) {
+    if (it->running && !IsShellExplorerExe(it->target[0] ? it->target : it->path) &&
+        (HasWinKey(it) || (it->type == T_URL && it->appmode)) && !force && RevealHiddenWindow(it)) {
         if (cfg.bounce) it->bounce = GetTickCount() | 1;
         Kick();
         return;
@@ -3534,6 +4289,7 @@ static float BounceOff(Item *it, BOOL *active) {
     return fabsf(sinf(x * PI_F * 2.f)) * (1.f - x * 0.55f) * M.S * 0.48f;
 }
 
+static float g_bubbleA = 1.f;   /* 0..1: the tooltip fades and slides in / out through this */
 static void DrawBubbleAt(GpGraphics *g, const WCHAR *text, float ix, float iy, float iw, float ih) {
     float w = TextWidth(g, text, g_font) + 24, h = 28, x, y;
     switch (cfg.edge) {
@@ -3546,9 +4302,11 @@ static void DrawBubbleAt(GpGraphics *g, const WCHAR *text, float ix, float iy, f
     if (x + w > winW - 4) x = winW - 4 - w;
     if (y < 4) y = 4;
     if (y + h > winH - 4) y = winH - 4 - h;
-    FillRR(g, ARGBC(228, 38, 38, 42), x, y, w, h, 9);
-    StrokeRR(g, ARGBC(50, 255, 255, 255), 1, x, y, w, h, 9);
-    DrawCentered(g, text, g_font, x, y, w, h, ARGBC(255, 245, 245, 247));
+    float sl = (1.f - g_bubbleA) * 6.f;   /* comes in from the icon's side */
+    switch (cfg.edge) { case E_TOP: y -= sl; break; case E_LEFT: x -= sl; break; case E_RIGHT: x += sl; break; default: y += sl; }
+    FillRR(g, ARGBC((int)(228 * g_bubbleA), 38, 38, 42), x, y, w, h, 9);
+    StrokeRR(g, ARGBC((int)(50 * g_bubbleA), 255, 255, 255), 1, x, y, w, h, 9);
+    DrawCentered(g, text, g_font, x, y, w, h, ARGBC((int)(255 * g_bubbleA), 245, 245, 247));
 }
 
 static void RefreshAccent(void) {
@@ -3565,13 +4323,6 @@ static void RefreshAccent(void) {
     }
 }
 
-/* ---- true frosted glass: a click-through, rounded "backdrop" window under the dock that DWM blurs live ---- */
-typedef struct { int AccentState, AccentFlags; DWORD GradientColor; int AnimationId; } ACCENTPOLICY;
-typedef struct { int Attribute; PVOID Data; ULONG Size; } WCAD;
-typedef BOOL (WINAPI *pSetWCA)(HWND, WCAD *);
-static pSetWCA g_swca;
-static BOOL g_blurOK;
-static HWND g_back;
 static RECT g_backRc;
 static BOOL g_dtActive;
 
@@ -3630,7 +4381,6 @@ static void UpdateBackdrop(void) {
        DWM blur window is no longer used: it could never be clipped to the rounded panel on Windows 11
        (the accent blur always fills the whole window rect), which is what produced the square frost
        corners and the white blocks while the bar was being resized. */
-    if (g_back && IsWindowVisible(g_back)) ShowWindow(g_back, SW_HIDE);
 }
 
 /* MiniDock is a desktop accessory: it must never claim a taskbar button. The dock itself is a tool
@@ -3776,13 +4526,13 @@ static void DrawCC(GpGraphics *g, float x, float y, float w, float h) {
 }
 
 static void DrawBar(GpGraphics *G_, float bx, float by, float bw, float bh, float rad, float tx, float ty) {
+    bx += 1.f; by += 1.f; bw -= 2.f; bh -= 2.f;
+    if (bw < 6.f || bh < 6.f) return;
+    if (rad > bh / 2.f) rad = bh / 2.f;
     if (cfg.opacity <= 0) return;
     float op = cfg.opacity / 100.f;
-    if (cfg.bgMode == 2) {
-        if (g_blurOK) {   /* live DWM blur sits underneath; just add a light tint */
-            int al = (int)(op * (g_dark ? 120 : 150));
-            FillRR(G_, g_dark ? ARGBC(al, 22, 23, 28) : ARGBC(al, 252, 252, 255), bx, by, bw, bh, rad);
-        } else if (g_frost) {   /* fallback: captured + blurred backdrop */
+    if (cfg.bgMode == 2 && !EcoActive()) {
+        if (g_frost) {   /* captured + blurred backdrop, painted inside the layered window */
             GpPath *cp;
             GdipCreatePath(0, &cp);
             DrawRoundRectPath(cp, bx, by, bw, bh, rad);
@@ -3867,17 +4617,23 @@ static BOOL FrostSnapGrab(FrostSnap *f, const RECT *scr) {
     return TRUE;
 }
 
-static void FrostSnapPaint(GpGraphics *g, FrostSnap *f, float x, float y, float w, float h, float rad, float op) {
+/* sw / sh <= 0: use the whole snapshot as the source; otherwise only that part (snapshot pixels) */
+static void FrostSnapPaintSub(GpGraphics *g, FrostSnap *f, float x, float y, float w, float h, float rad, float op,
+                              float sx, float sy, float sw, float sh) {
     if (!f->gp || op <= 0.01f) return;
+    if (sw <= 0.f || sh <= 0.f) { sx = 0.f; sy = 0.f; sw = (float)f->w; sh = (float)f->h; }
     GpPath *cp;
     GdipCreatePath(0, &cp);
     DrawRoundRectPath(cp, x, y, w, h, rad);
     GdipSetClipPath(g, cp, 0);
     float cm[25] = { 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, op, 0, 0, 0, 0, 0, 1 };
     GdipSetImageAttributesColorMatrix(g_attrFrost, 1, TRUE, cm, NULL, 0);
-    GdipDrawImageRectRect(g, f->gp, x, y, w, h, 0, 0, (REAL)f->w, (REAL)f->h, 2, g_attrFrost, NULL, NULL);
+    GdipDrawImageRectRect(g, f->gp, x, y, w, h, sx, sy, sw, sh, 2, g_attrFrost, NULL, NULL);
     GdipResetClip(g);
     GdipDeletePath(cp);
+}
+static void FrostSnapPaint(GpGraphics *g, FrostSnap *f, float x, float y, float w, float h, float rad, float op) {
+    FrostSnapPaintSub(g, f, x, y, w, h, rad, op, 0.f, 0.f, 0.f, 0.f);
 }
 
 static void DrawReflection(GpGraphics *G_, GpBitmap *ic, float lx, float ry, float sz) {
@@ -3997,10 +4753,9 @@ static int ClockLines(ClkLine *L) {
 static float Damp(float f, float k) { return 1.f - powf(1.f - f, k); }   /* frame-rate independent easing */
 static BOOL RenderFrame(void) {
     if (!g_hwnd || !g_g) return FALSE;
-    static DWORD sPrevFrame;
     DWORD nowMs = GetTickCount();
-    float dtf = sPrevFrame ? (float)(nowMs - sPrevFrame) : 15.f;
-    sPrevFrame = nowMs;
+    float dtf = g_lastFrameTick ? (float)(nowMs - g_lastFrameTick) : (float)AnimInterval();
+    g_lastFrameTick = nowMs;
     if (dtf < 0.5f) dtf = 0.5f;
     if (dtf > 60.f) dtf = 60.f;
     float dk = dtf / 15.f;   /* 1.0 == the 15 ms cadence the easing constants were tuned at */
@@ -4011,7 +4766,10 @@ static BOOL RenderFrame(void) {
     float S = M.S, Z = M.Z, g = M.g, sepW = M.sepW, padX = M.padX, pad = M.pad;
 
     float ht = (float)(gForceHide ? 1 : gHideTgt);
-    if (fabsf(ht - gHideCur) > 0.004f) { gHideCur += (ht - gHideCur) * Damp(0.28f, dk); anim = TRUE; } else gHideCur = ht;
+    if (fabsf(ht - gHideCur) > 0.004f) {
+        float hideRate = ht > gHideCur ? 0.19f : 0.28f; /* slower exit, quick enough reveal */
+        gHideCur += (ht - gHideCur) * Damp(hideRate, dk); anim = TRUE;
+    } else gHideCur = ht;
     {   /* fullscreen app: slide the whole dock down out of the screen instead of blinking it away */
         float ft = (float)gFsTgt;
         if (fabsf(ft - gFsOff) > 0.004f) { gFsOff += (ft - gFsOff) * Damp(gFsTgt ? 0.30f : 0.26f, dk); anim = TRUE; }
@@ -4050,6 +4808,20 @@ static BOOL RenderFrame(void) {
         if (i == dragIdx) tgt = removing ? 0.f : (it->type == T_SEP ? sepW : S);
         float d = tgt - it->cur;
         if (fabsf(d) > 0.3f) { it->cur += d * Damp(0.38f, dk); anim = TRUE; } else it->cur = tgt;
+        if (it->type != T_SEP) {   /* hover plate fades; the press squash is a small spring that overshoots a little on release */
+            if (!(it->hov >= 0.f && it->hov <= 1.f)) it->hov = 0.f;
+            if (!(fabsf(it->prs) < 2.f) || !(fabsf(it->prsV) < 2.f)) { it->prs = 0.f; it->prsV = 0.f; }
+            float ht = (cfg.iconHover && i == hot && hover && dragIdx < 0 && gapIdx < 0) ? 1.f : 0.f;
+            if (fabsf(ht - it->hov) > 0.01f) { it->hov += (ht - it->hov) * Damp(0.30f, dk); anim = TRUE; } else it->hov = ht;
+            float pt = (cfg.iconPress && i == pressIdx && !dragging && dragIdx < 0 && GetCapture() == g_hwnd) ? 1.f : 0.f;
+            if (fabsf(pt - it->prs) > 0.004f || fabsf(it->prsV) > 0.004f) {
+                float sk = dk > 2.f ? 2.f : dk;   /* explicit integration: keep the step small after a hitch */
+                it->prsV += (pt - it->prs) * 0.24f * sk;
+                it->prsV *= powf(0.70f, sk);
+                it->prs += it->prsV * sk;
+                anim = TRUE;
+            } else { it->prs = pt; it->prsV = 0.f; }
+        }
     }
     float gapTgt = gapIdx >= 0 ? S : 0;
     if (fabsf(gapTgt - gapCur) > 0.3f) { gapCur += (gapTgt - gapCur) * Damp(0.4f, dk); anim = TRUE; } else gapCur = gapTgt;
@@ -4080,7 +4852,15 @@ static BOOL RenderFrame(void) {
     }
     barBottom = (float)LH - M.margin - 2;
     barTop = barBottom - M.barH;
-    hot = (hover && dragIdx < 0) ? HitIndex(mouseU, mouseV) : -1;
+    if (hover && dragIdx < 0) {
+        int keep = -1;
+        if (hot >= 0 && hot < nItems && items[hot].cur > 1) {
+            float e = Sc(3);
+            if (mouseU >= slotL[hot] - M.g / 2 - e && mouseU <= slotR[hot] + M.g / 2 + e) keep = hot;
+        }
+        int nh = keep >= 0 ? hot : HitIndex(mouseU, mouseV);
+        if (nh != hot) { hot = nh; Kick(); }
+    } else hot = -1;
 
     float iconBottom = barBottom - pad - 2 - (g_reflIn ? g_reflH : 0);
     float off = hda * (M.barH + M.margin + 14), tx = 0, ty = 0;
@@ -4090,7 +4870,8 @@ static BOOL RenderFrame(void) {
     if (rad > M.barH / 2) rad = M.barH / 2;
     MapR(barL, barTop, barW, M.barH, &bx, &by, &bw, &bh);
     {   /* widgets: logical left edge of each, right or left of the bar */
-        float gapW = g + 6;
+        float gapW = (g + 6) * (float)(cfg.widgetCompact < 25 ? 25 : cfg.widgetCompact > 100 ? 100 : cfg.widgetCompact) / 100.f;
+        if (gapW < Sc(3)) gapW = Sc(3);
         if (!Horiz() && g_wn > 0) {
             float u = cfg.wSide ? (barL - gapW - M.barH) : (barL + barW + gapW);
             for (int k = 0; k < g_wn; k++) g_wU[g_wk[k]] = u;
@@ -4146,6 +4927,12 @@ static BOOL RenderFrame(void) {
             if (wid == W_RES) { DrawRes(G_, cx0, cy0, cw0, ch0); continue; }
             if (wid == W_TOOL) { DrawTool(G_, cx0, cy0, cw0, ch0); continue; }
             if (wid == W_POWER) { DrawPowerWidget(G_, cx0, cy0, cw0, ch0); continue; }
+            if (wid == W_BATT) { DrawBattWidget(G_, cx0, cy0, cw0, ch0); continue; }
+            if (wid == W_IME) {
+                WCHAR im[4]; lstrcpynW(im, ImeLabel(), 4);
+                DrawCentered(G_, im, g_fontBold, cx0, cy0, cw0, ch0, g_dark ? ARGBC(235, 245, 245, 250) : ARGBC(232, 30, 32, 40));
+                continue;
+            }
             if (wid == W_MODE) { DrawMode(G_, cx0, cy0, cw0, ch0); continue; }
             if (wid == W_TRAY) { DrawTray(G_, cx0, cy0, cw0, ch0); continue; }
             ClkLine L[4];
@@ -4217,6 +5004,15 @@ static BOOL RenderFrame(void) {
             float bo = BounceOff(it, &bAct), sz = it->cur, lx = slotL[i] + it->slide;
             float ix, iy, iw, ih;
             MapR(lx, iconBottom - sz - bo, sz * Asp(it), sz, &ix, &iy, &iw, &ih);
+            if (it->hov > 0.02f) {   /* soft plate under the pointer */
+                float pd = sz * 0.09f;
+                int al = (int)(it->hov * (g_dark ? 40.f : 30.f));
+                FillRR(G_, g_dark ? ARGBC(al, 255, 255, 255) : ARGBC(al, 0, 0, 0), ix - pd, iy - pd, iw + 2 * pd, ih + 2 * pd, sz * 0.27f);
+            }
+            if (fabsf(it->prs) > 0.004f) {   /* press squash around the icon centre */
+                float k = 1.f - 0.09f * it->prs, dx = iw * (1.f - k) / 2, dy = ih * (1.f - k) / 2;
+                ix += dx; iy += dy; iw *= k; ih *= k;
+            }
             if (cfg.plateMode && it->type != T_NOTE) {   /* app groups get the same plate as every other icon */
                 float pr = sz * cfg.plateRadius / 100.f;
                 if (pr > sz / 2) pr = sz / 2;
@@ -4247,10 +5043,23 @@ static BOOL RenderFrame(void) {
         }
         if (bAct) anim = TRUE;
 
-        if (hot >= 0 && cfg.labels && !g_pv && items[hot].type != T_SEP && hover && gapIdx < 0 && items[hot].cur > 1 && !gMenuOpen) {
-            float ix, iy, iw, ih;
-            MapR(slotL[hot], iconBottom - items[hot].cur, items[hot].cur * Asp(&items[hot]), items[hot].cur, &ix, &iy, &iw, &ih);
-            DrawBubbleAt(G_, items[hot].name, ix, iy, iw, ih);
+        {   /* tooltip: follows the pointer from icon to icon, fades in and out */
+            static int labIdx = -1;
+            static float labA;
+            BOOL labOk = hot >= 0 && cfg.labels && !g_pv && items[hot].type != T_SEP && hover && gapIdx < 0 && items[hot].cur > 1 && !gMenuOpen;
+            if (labOk) labIdx = hot;
+            float lt = labOk ? 1.f : 0.f;
+            if (!cfg.labelFade) labA = lt;
+            else if (fabsf(lt - labA) > 0.01f) { labA += (lt - labA) * Damp(labOk ? 0.35f : 0.30f, dk); anim = TRUE; }
+            else labA = lt;
+            if (!labOk && labA <= 0.f) labIdx = -1;
+            if (labIdx >= 0 && labIdx < n && labA > 0.02f && items[labIdx].type != T_SEP && items[labIdx].cur > 1 && !g_pv && !gMenuOpen) {
+                float ix, iy, iw, ih;
+                MapR(slotL[labIdx], iconBottom - items[labIdx].cur, items[labIdx].cur * Asp(&items[labIdx]), items[labIdx].cur, &ix, &iy, &iw, &ih);
+                g_bubbleA = labA;
+                DrawBubbleAt(G_, items[labIdx].name, ix, iy, iw, ih);
+                g_bubbleA = 1.f;
+            }
         }
 
         GdipResetWorldTransform(G_);
@@ -4284,6 +5093,27 @@ static BOOL RenderFrame(void) {
     SIZE sz = { winW, winH };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     UpdateLayeredWindow(g_hwnd, NULL, &pt, &sz, g_memdc, &src, 0, &bf, ULW_ALPHA);
+    /* 同时显示：把同一张位图贴到其它显示器的相同相对位置 */
+    if ((cfg.mirrorAll || cfg.monitor >= g_nmon) && g_nmon > 1) {
+        int activeMirrors = 0;
+        for (int i = 0; i < g_nmon && i < 8; i++) {
+            MONITORINFO mi2;
+            ZeroMemory(&mi2, sizeof mi2);
+            mi2.cbSize = sizeof mi2;
+            if (!GetMonitorInfoW(g_mons[i], &mi2)) continue;
+            if (EqualRect(&mi2.rcMonitor, &g_mi.rcMonitor)) continue; /* never mirror over the source display */
+            int mx = mi2.rcMonitor.left + (winX - g_mi.rcMonitor.left);
+            int my = mi2.rcMonitor.top + (winY - g_mi.rcMonitor.top);
+            MirCreate(i, mx, my, winW, winH);
+            POINT mp = { mx, my };
+            if (g_mir[i]) {
+                UpdateLayeredWindow(g_mir[i], NULL, &mp, &sz, g_memdc, &src, 0, &bf, ULW_ALPHA);
+                ShowWindow(g_mir[i], IsWindowVisible(g_hwnd) ? SW_SHOWNA : SW_HIDE);
+                activeMirrors++;
+            }
+        }
+        g_nmir = activeMirrors;
+    } else if (g_nmir) MirDestroyAll();
     UpdateBackdrop();
     if (gFsTgt && gFsOff > 0.995f && !gFsHidden) {   /* fully slid out: take the window off screen without a blink */
         gFsHidden = TRUE;
@@ -4291,6 +5121,40 @@ static BOOL RenderFrame(void) {
         UpdateBackdrop();
     }
     return anim;
+}
+
+
+/* ---------- 多显示器“同时显示”：镜像窗口 ---------- */
+static LRESULT CALLBACK MirProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MOUSEWHEEL: case WM_MOUSELEAVE:
+        if (g_hwnd) PostMessageW(g_hwnd, m, w, l);   /* 坐标与主 Dock 完全一致，直接转发 */
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void MirCreate(int idx, int x, int y, int w, int h) {
+    static BOOL reg;
+    if (!reg) {
+        reg = TRUE;
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof wc);
+        wc.cbSize = sizeof wc;
+        wc.lpfnWndProc = MirProc;
+        wc.hInstance = g_inst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.lpszClassName = L"MiniDockMirror";
+        RegisterClassExW(&wc);
+    }
+    if (!g_mir[idx]) g_mir[idx] = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"MiniDockMirror", L"", WS_POPUP, x, y, w, h, NULL, NULL, g_inst, NULL);
+    if (g_mir[idx]) SetWindowPos(g_mir[idx], HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+static void MirDestroyAll(void) {
+    for (int i = 0; i < 8; i++) if (g_mir[i]) { DestroyWindow(g_mir[i]); g_mir[i] = NULL; }
+    g_nmir = 0;
 }
 
 /* Animation frame pacing: ask the monitor for its refresh rate instead of a fixed 15 ms timer, and
@@ -4308,9 +5172,10 @@ static int AnimInterval(void) {
 static void Kick(void) {
     if (!g_hwnd) return;
     if (!gAnimOn) {
-        gAnimOn = TRUE;
+        g_lastFrameTick = GetTickCount();
         timeBeginPeriod(1);
-        SetTimer(g_hwnd, T_ANIM, AnimInterval(), NULL);
+        if (SetTimer(g_hwnd, T_ANIM, AnimInterval(), NULL)) gAnimOn = TRUE;
+        else { timeEndPeriod(1); g_lastFrameTick = 0; }
     }
     KillTimer(g_hwnd, T_TRIM);
 }
@@ -4550,8 +5415,8 @@ static void MenuDraw(MenuCtx *c, HWND h) {
     GdipGraphicsClear(g, 0);
     float ox = SHM, oy = SHM, pad = (float)Sc(6);
     for (int i = 8; i >= 1; i--) FillRR(g, ARGBC(5, 0, 0, 0), ox - i, oy - i + 4, c->mw + 2 * i, c->mh + 2 * i, 16.f + i);
-    if (cfg.menuFrost && c->frost.gp) FrostSnapPaint(g, &c->frost, ox, oy, c->mw, c->mh, 16.f, 1.f);
-    FillRR(g, (cfg.menuFrost && c->frost.gp) ? (g_menuDark ? ARGBC(34, 36, 37, 43) : ARGBC(40, 250, 250, 253)) : (g_menuDark ? ARGBC(244, 36, 37, 43) : ARGBC(244, 250, 250, 253)), ox, oy, c->mw, c->mh, 16);
+    if (cfg.menuFrost && !EcoActive() && c->frost.gp) FrostSnapPaint(g, &c->frost, ox, oy, c->mw, c->mh, 16.f, 1.f);
+    FillRR(g, (cfg.menuFrost && !EcoActive() && c->frost.gp) ? (g_menuDark ? ARGBC(34, 36, 37, 43) : ARGBC(40, 250, 250, 253)) : (g_menuDark ? ARGBC(244, 36, 37, 43) : ARGBC(244, 250, 250, 253)), ox, oy, c->mw, c->mh, 16);
     StrokeRR(g, g_menuDark ? ARGBC(70, 255, 255, 255) : ARGBC(45, 0, 0, 0), 1, ox, oy, c->mw, c->mh, 16);
     for (int i = 0; i < c->n; i++) {
         float y = oy + c->y[i];
@@ -4669,7 +5534,7 @@ static int ShowMenu(const CmItem *items_, int n, int ax, int ay) {
     if (CanvasNew(&c->cv, W, H)) {
         HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLS_MENU, L"", WS_POPUP, px, py, W, H, NULL, NULL, g_inst, NULL);
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)c);
-        if (cfg.menuFrost) FrostSnapGrab(&c->frost, &c->scr);   /* blur of what is behind the menu, taken before it appears */
+        if (cfg.menuFrost && !EcoActive()) FrostSnapGrab(&c->frost, &c->scr);   /* blur of what is behind the menu, taken before it appears */
         MenuDraw(c, h);
         ShowWindow(h, SW_SHOWNA);
         SetCapture(h);
@@ -4696,6 +5561,7 @@ typedef struct {
     RECT btn;                  /* top-right view switch button */
     RECT scr;
     int gi, cols, rows, hover, done, inMenu, px, py, dragK, alpha, dy, list;
+    int nvis, vis[MAXK];
     BOOL dragging, ready, plusDown;
     POINT dp, down;
     DWORD t0;
@@ -4711,19 +5577,22 @@ static void FanDragOut(const WCHAR *path, HWND hide);
 static BOOL BuildItem(Item *it, const WCHAR *s0);
 
 static void GrpLayout(GrpCtx *c) {
-    int nk = c->g->nk + (c->g->nk < MAXK ? 1 : 0);   /* + the "add" cell */
+    c->nvis = 0;
+    for (int i = 0; i < c->g->nk; i++) if (1) c->vis[c->nvis++] = i;
+    int nk = c->nvis + (c->g->nk < MAXK ? 1 : 0);   /* + the "add" cell */
     c->list = (c->g->appmode & 4) != 0;              /* bit 2 of appmode: show the group as a list */
+    c->titleH = (float)Sc(38);
     if (c->list) {
         c->cols = 1;
         c->rows = nk < 1 ? 1 : nk;
-        c->cw = (float)Sc(320); c->ch = (float)Sc(46); c->pad = (float)Sc(14); c->titleH = (float)Sc(38);
+        c->cw = (float)Sc(320); c->ch = (float)Sc(46); c->pad = (float)Sc(14);
         c->W = c->cw + 2 * c->pad;
         c->H = c->titleH + c->rows * c->ch + 2 * c->pad;
-        return;
+                return;
     }
     c->cols = nk < 4 ? (nk < 1 ? 3 : nk) : (nk > 12 ? 6 : 4);
     c->rows = nk < 1 ? 1 : (nk + c->cols - 1) / c->cols;
-    c->cw = (float)Sc(100); c->ch = (float)Sc(112); c->pad = (float)Sc(16); c->titleH = (float)Sc(38);
+    c->cw = (float)Sc(100); c->ch = (float)Sc(112); c->pad = (float)Sc(16);
     c->W = c->cols * c->cw + 2 * c->pad;
     if (c->W < Sc(250)) c->W = (float)Sc(250);
     c->H = c->titleH + c->rows * c->ch + 2 * c->pad;
@@ -4770,7 +5639,7 @@ static void GrpDraw(GrpCtx *c, HWND h) {
     GdipGraphicsClear(g, 0);
     float ox = SHM, oy = SHM;
     for (int i = 8; i >= 1; i--) FillRR(g, ARGBC(5, 0, 0, 0), ox - i, oy - i + 5, c->W + 2 * i, c->H + 2 * i, 22.f + i);
-    BOOL frost = cfg.sbPopFrost && c->frost.gp != NULL;
+    BOOL frost = cfg.groupFrost && !EcoActive() && c->frost.gp != NULL;
     if (frost) FrostSnapPaint(g, &c->frost, ox, oy, c->W, c->H, 22.f, PopBlurOp());
     {
         int gp = cfg.grpOpacity < 20 ? 20 : cfg.grpOpacity > 100 ? 100 : cfg.grpOpacity;
@@ -4782,8 +5651,8 @@ static void GrpDraw(GrpCtx *c, HWND h) {
     StrokeRR(g, g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(45, 0, 0, 0), 1, ox, oy, c->W, c->H, 22);
     ARGB tc = g_dark ? ARGBC(255, 240, 240, 245) : ARGBC(255, 28, 28, 34);
     ARGB sub = g_dark ? ARGBC(120, 200, 202, 214) : ARGBC(140, 90, 94, 108);
-    DrawCentered(g, c->g->name, g_fontBold, ox, oy + 2, c->W, c->titleH - Sc(14), tc);   /* title on its own line */
-    DrawTextBox(g, (c->g->appmode & 1) ? L"临时组 · 重启后清空 · 可拖入 / 拖出文件 · 点击标题重命名" : L"点击标题重命名", g_font, ox + Sc(12), oy + c->titleH - Sc(14), c->W - Sc(76), Sc(14), sub, TRUE);   /* left-aligned hint, clear of the view button */
+    DrawCentered(g, c->g->name, g_fontBold, ox + Sc(18), oy + Sc(2), c->W - Sc(72), Sc(26), tc);
+    DrawTextBox(g, (c->g->appmode & 1) ? L"临时组 · 重启后清空 · 可拖入 / 拖出文件" : L"点击标题重命名", g_font, ox + Sc(12), oy + Sc(27), c->W - Sc(76), Sc(14), sub, TRUE);
     {   /* view switch: the only obvious way to discover the list / grid modes */
         float bw = (float)Sc(34), bh = (float)Sc(24);
         c->btn.left = (int)(ox + c->W - bw - Sc(14)); c->btn.top = (int)(oy + Sc(8));
@@ -4797,16 +5666,16 @@ static void GrpDraw(GrpCtx *c, HWND h) {
         }
     }
     float is = (float)Sc(56);
-    int total = c->g->nk + (c->g->nk < MAXK ? 1 : 0);
+    int total = c->nvis + (c->g->nk < MAXK ? 1 : 0);
     if (c->list) {   /* one app per row: icon + name, like a menu */
         float rs_ = (float)Sc(32), x0 = ox + c->pad, y0 = oy + c->titleH + c->pad;
         for (int k = 0; k < total; k++) {
             float y = y0 + k * c->ch;
-            BOOL isAdd = (k == c->g->nk);
+            BOOL isAdd = (k == c->nvis);
             if (k == c->hover && !c->dragging) FillRR(g, g_dark ? ARGBC(45, 255, 255, 255) : ARGBC(26, 0, 0, 0), x0, y + 1, c->cw, c->ch - 3, 10);
-            if (!isAdd && c->dragging && k == c->dragK) continue;
+            if (!isAdd && c->dragging && c->vis[k] == c->dragK) continue;
             if (isAdd) {
-                float px0 = x0 + (c->ch - rs_) / 2 - 6, py0 = y + (c->ch - rs_) / 2;
+                float px0 = x0 + (c->ch - rs_) / 2, py0 = y + (c->ch - rs_) / 2;
                 StrokeRR(g, g_dark ? ARGBC(130, 255, 255, 255) : ARGBC(130, 0, 0, 0), 1.4f, px0, py0, rs_ * 0.72f, rs_ * 0.72f, rs_ * 0.2f);
                 GpPen *pp;
                 GdipCreatePen1(g_dark ? ARGBC(200, 255, 255, 255) : ARGBC(200, 0, 0, 0), 2.f, 2, &pp);
@@ -4817,14 +5686,15 @@ static void GrpDraw(GrpCtx *c, HWND h) {
                 DrawTextBox(g, L"添加应用 / 文件…", g_font, x0 + c->ch + 4, y, c->cw - c->ch - 8, c->ch, sub, TRUE);
                 continue;
             }
-            if (c->g->kids[k].icon) DrawIconPlated(g, c->g->kids[k].icon, x0 + (c->ch - rs_) / 2 - 6, y + (c->ch - rs_) / 2, rs_, (float)cfg.plateRadius);
-            DrawTextBox(g, c->g->kids[k].name, g_font, x0 + c->ch + 4, y, c->cw - c->ch - 8, c->ch, tc, TRUE);
+            int ri = c->vis[k];
+            if (ItemIco(&c->g->kids[ri])) DrawIconPlated(g, ItemIco(&c->g->kids[ri]), x0 + (c->ch - rs_) / 2, y + (c->ch - rs_) / 2, rs_, (float)cfg.plateRadius);
+            DrawTextBox(g, c->g->kids[ri].name, g_font, x0 + c->ch + 4, y, c->cw - c->ch - 8, c->ch, tc, TRUE);
         }
     } else {
     for (int k = 0; k < total; k++) {
         int col = k % c->cols, row = k / c->cols;
         float x = ox + c->pad + col * c->cw, y = oy + c->titleH + c->pad + row * c->ch;
-        if (k == c->g->nk) {   /* the "+" cell: add a file / folder / link from any location */
+        if (k == c->nvis) {   /* the "+" cell: add a file / folder / link from any location */
             if (k == c->hover) FillRR(g, g_dark ? ARGBC(50, 255, 255, 255) : ARGBC(30, 0, 0, 0), x, y, c->cw, c->ch, 12);
             float px0 = x + (c->cw - is) / 2, py0 = y + 8;
             StrokeRR(g, g_dark ? ARGBC(150, 255, 255, 255) : ARGBC(150, 0, 0, 0), 1.6f, px0, py0, is, is, is * 0.24f);
@@ -4836,16 +5706,17 @@ static void GrpDraw(GrpCtx *c, HWND h) {
             DrawCentered(g, L"添加", g_font, x + 2, y + 8 + is + 4, c->cw - 4, (float)Sc(22), sub);
             continue;
         }
-        BOOL drag = c->dragging && k == c->dragK;
+        int ri = c->vis[k];
+        BOOL drag = c->dragging && ri == c->dragK;
         if (k == c->hover && !c->dragging) FillRR(g, g_dark ? ARGBC(50, 255, 255, 255) : ARGBC(30, 0, 0, 0), x, y, c->cw, c->ch, 12);
         if (drag) { FillRR(g, g_dark ? ARGBC(30, 255, 255, 255) : ARGBC(20, 0, 0, 0), x + 3, y + 3, c->cw - 6, c->ch - 6, 12); continue; }
-        if (c->g->kids[k].icon) DrawIconPlated(g, c->g->kids[k].icon, x + (c->cw - is) / 2, y + 8, is, (float)cfg.plateRadius);
-        DrawTextBox(g, c->g->kids[k].name, g_font, x + 4, y + 8 + is + 4, c->cw - 8, (float)Sc(40), tc, FALSE);   /* long names wrap to two lines + ellipsis */
+        if (ItemIco(&c->g->kids[ri])) DrawIconPlated(g, ItemIco(&c->g->kids[ri]), x + (c->cw - is) / 2, y + 8, is, (float)cfg.plateRadius);
+        DrawTextBox(g, c->g->kids[ri].name, g_font, x + 4, y + 8 + is + 4, c->cw - 8, (float)Sc(40), tc, FALSE);   /* long names wrap to two lines + ellipsis */
     }
     }
-    if (c->dragging && c->dragK >= 0 && c->dragK < c->g->nk && c->g->kids[c->dragK].icon) {
+    if (c->dragging && c->dragK >= 0 && c->dragK < c->g->nk && ItemIco(&c->g->kids[c->dragK])) {
         float giz = c->list ? (float)Sc(34) : is;
-        DrawImg(g, c->g->kids[c->dragK].icon, c->dp.x - giz / 2, c->dp.y - giz / 2, giz, giz, TRUE);
+        DrawImg(g, ItemIco(&c->g->kids[c->dragK]), c->dp.x - giz / 2, c->dp.y - giz / 2, giz, giz, TRUE);
     }
     CanvasPresentA(&c->cv, h, c->px, c->py + c->dy, c->alpha);
 }
@@ -4856,12 +5727,12 @@ static int GrpHit(GrpCtx *c, int x, int y) {
     if (c->list) {
         if (lx > c->cw) return -1;
         int row = (int)(ly / c->ch);
-        return (row >= 0 && row < c->g->nk + (c->g->nk < MAXK ? 1 : 0)) ? row : -1;
+        return (row >= 0 && row < c->nvis + (c->g->nk < MAXK ? 1 : 0)) ? row : -1;
     }
     int col = (int)(lx / c->cw), row = (int)(ly / c->ch);
     if (col >= c->cols) return -1;
     int k = row * c->cols + col;
-    return (k >= 0 && k < c->g->nk + (c->g->nk < MAXK ? 1 : 0)) ? k : -1;
+    return (k >= 0 && k < c->nvis + (c->g->nk < MAXK ? 1 : 0)) ? k : -1;
 }
 
 static void ShowGroupMenu(GrpCtx *c, HWND h, int k);
@@ -4902,13 +5773,16 @@ static LRESULT CALLBACK GrpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (row < 0) row = 0;
                     t = row * c->cols + col;
                 }
-                if (t >= c->g->nk) t = c->g->nk - 1;
-                if (t != c->dragK && t >= 0) {
-                    Item tmp = c->g->kids[c->dragK];
-                    if (c->dragK < t) memmove(&c->g->kids[c->dragK], &c->g->kids[c->dragK + 1], sizeof(Item) * (t - c->dragK));
-                    else memmove(&c->g->kids[t + 1], &c->g->kids[t], sizeof(Item) * (c->dragK - t));
-                    c->g->kids[t] = tmp;
-                    c->dragK = t;
+                if (t >= c->nvis) t = c->nvis - 1;
+                if (t >= 0 && t < c->nvis) {
+                    int targetReal = c->vis[t];
+                    if (targetReal != c->dragK) {
+                        Item tmp = c->g->kids[c->dragK];
+                        c->g->kids[c->dragK] = c->g->kids[targetReal];
+                        c->g->kids[targetReal] = tmp;
+                        c->dragK = targetReal;
+                        GrpLayout(c);
+                    }
                 }
                 GrpDraw(c, h);
                 /* temporary group: drag a file out of the popup to copy it elsewhere */
@@ -4934,8 +5808,8 @@ static LRESULT CALLBACK GrpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN: {
         int k = GrpHit(c, x, y);
-        c->plusDown = (k >= 0 && k == c->g->nk);
-        c->dragK = (k >= 0 && k < c->g->nk) ? k : -1; c->down.x = x; c->down.y = y; c->dragging = FALSE;
+        c->plusDown = (k >= 0 && k == c->nvis);
+        c->dragK = (k >= 0 && k < c->nvis) ? c->vis[k] : -1; c->down.x = x; c->down.y = y; c->dragging = FALSE;
         if (k >= 0) SetCapture(h);
         return 0;
     }
@@ -4951,9 +5825,9 @@ static LRESULT CALLBACK GrpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int dk = c->dragK;
         c->dragK = -1; c->dragging = FALSE;
         if (GetCapture() == h) ReleaseCapture();
-        if (c->plusDown) { c->plusDown = FALSE; if (k == c->g->nk) GrpPlus(c, h); }
+        if (c->plusDown) { c->plusDown = FALSE; if (k == c->nvis) GrpPlus(c, h); }
         else if (was) { BuildGroupIcon(c->g); ScheduleSave(); Kick(); GrpDraw(c, h); }
-        else if (dk >= 0 && k == dk) { LaunchAsync(&c->g->kids[k]); c->done = 1; }
+        else if (dk >= 0 && k >= 0 && k < c->nvis && c->vis[k] == dk) { LaunchAsync(&c->g->kids[dk]); c->done = 1; }
         else if (k < 0 && y > SHM && y < SHM + c->titleH + 4 && x > SHM && x < SHM + c->W) {
             WCHAR nm[128];
             lstrcpynW(nm, c->g->name, 128);
@@ -4964,7 +5838,9 @@ static LRESULT CALLBACK GrpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
-    case WM_RBUTTONUP: { int rk = GrpHit(c, x, y); ShowGroupMenu(c, h, rk >= c->g->nk ? -1 : rk); return 0; }
+    case WM_RBUTTONUP: {
+        int rk=GrpHit(c,x,y); if(rk>=0&&rk<c->nvis)rk=c->vis[rk];else rk=-1; ShowGroupMenu(c,h,rk); return 0;
+    }
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -5010,7 +5886,7 @@ static void GrpPlus(GrpCtx *c, HWND h) {
 }
 
 static void ShowGroupMenu(GrpCtx *c, HWND h, int k) {
-    CmItem it[12];
+    CmItem it[24];
     int n = 0;
     if (k >= 0) {
         n = CmAdd(it, n, 1, L"打开", 0);
@@ -5035,12 +5911,15 @@ static void ShowGroupMenu(GrpCtx *c, HWND h, int k) {
     if (r == 1 && k >= 0) { LaunchAsync(&c->g->kids[k]); c->done = 1; }
     else if (r == 2 && k >= 0) { ExtractKid(c->gi, k); GrpRelayout(c, h); }
     else if (r == 3 && k >= 0) {
-        if (c->g->kids[k].icon) GdipDisposeImage(c->g->kids[k].icon);
+        FreeItem(&c->g->kids[k]);
         memmove(&c->g->kids[k], &c->g->kids[k + 1], sizeof(Item) * (c->g->nk - k - 1));
         c->g->nk--;
+        ZeroMemory(&c->g->kids[c->g->nk], sizeof(Item));
         BuildGroupIcon(c->g);
         ScheduleSave();
         GrpRelayout(c, h);   /* stays open so several apps can be removed in a row */
+    } else if (r >= 20 && r < 28 && k >= 0) {
+    } else if (r == 28 && k >= 0) {
     } else if (r == 4) {
         Item ni;
         if (ShortcutDialog(g_hset, &ni)) { if (!KidAdd(c->g, &ni)) FreeItem(&ni); ScheduleSave(); GrpRelayout(c, h); }
@@ -5070,7 +5949,7 @@ static void ShowGroup(int idx) {
     Item *g = &items[idx];
     GrpCtx *c = (GrpCtx *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(GrpCtx));
     if (!c) return;
-    c->g = g; c->gi = idx; c->hover = -1; c->dragK = -1; c->rad = 22;
+    c->g = g; c->gi = idx; c->hover = -1; c->dragK = -1; c->rad = 22; 
     GrpLayout(c);
     int W = (int)c->W + 2 * SHM, H = (int)c->H + 2 * SHM;
     GrpPlace(c, &c->px, &c->py);
@@ -5078,11 +5957,11 @@ static void ShowGroup(int idx) {
         HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLS_GRP, L"", WS_POPUP, c->px, c->py, W, H, NULL, NULL, g_inst, NULL);
         g_grpWnd = h;
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)c);
-        if (cfg.groupFrost) {
+        if (cfg.groupFrost && !EcoActive()) {
             RECT fs;
             fs.left = c->px + SHM; fs.top = c->py + SHM;
             fs.right = fs.left + (int)c->W; fs.bottom = fs.top + (int)c->H;
-            if (cfg.sbPopFrost) FrostSnapGrab(&c->frost, &fs);
+            if (cfg.groupFrost && !EcoActive()) FrostSnapGrab(&c->frost, &fs);
         }
         c->alpha = 0; c->dy = 22; c->t0 = GetTickCount();
         GrpSync(c, h);
@@ -6544,7 +7423,7 @@ static void ShowNote(void) {
 }
 
 /* ======================= icon dialog (file or link, fit mode, preview) ======================= */
-typedef struct { HWND hw, e, de; WCHAR text[1024]; WCHAR dark[1024]; int fit, ok, reset, done, darkMode; GpBitmap *prev; } IcoCtx;
+typedef struct { HWND hw, e, de; WCHAR text[1024]; WCHAR dark[1024]; int fit, ok, reset, done, darkMode; GpBitmap *prev; WCHAR lastUrl[1024]; } IcoCtx;
 #define ICO_EDIT 100
 #define ICO_BROWSE 102
 #define ICO_FIT0 111
@@ -6558,7 +7437,20 @@ static void IcoPreview(IcoCtx *c) {
     WCHAR t[1024];
     GetWindowTextW(c->e, t, 1024);
     StrTrimW(t, L" \t\"");
-    if (t[0] && !IsUrlStr(t) && GetFileAttributesW(t) != INVALID_FILE_ATTRIBUTES) {
+    if (t[0] && IsUrlStr(t)) {
+        /* 网络图标：下载到临时文件后预览（同一链接只下一次） */
+        WCHAR tmp[MAX_PATH], nm[64];
+        wsprintfW(nm, L"mdprev_%08x.img", Fnv(t));
+        GetTempPathW(MAX_PATH, tmp);
+        PathCombineW(tmp, tmp, nm);
+        DeleteFileW(tmp);
+        if (URLDownloadToFileW(NULL, t, tmp, 0, NULL) == S_OK) {
+            GpBitmap *s = NULL;
+            if (GdipCreateBitmapFromFile(tmp, &s) == 0 && s) { c->prev = FitBitmap(s, 112, c->fit, 0.94f); GdipDisposeImage(s); }
+            lstrcpynW(c->lastUrl, t, 1024);
+        }
+        DeleteFileW(tmp);
+    } else if (t[0] && GetFileAttributesW(t) != INVALID_FILE_ATTRIBUTES) {
         GpBitmap *s = NULL;
         if (GdipCreateBitmapFromFile(t, &s) == 0 && s) { c->prev = FitBitmap(s, 112, c->fit, 0.94f); GdipDisposeImage(s); }
     }
@@ -6580,6 +7472,9 @@ static LRESULT CALLBACK IcoProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_ERASEBKGND) return DlgErase(h, (HDC)w);
     if (DlgCommon(m, w, l, &r)) return r;
     switch (m) {
+    case WM_TIMER:
+        if (w == 1) { KillTimer(h, 1); IcoPreview(c); }
+        return 0;
     case WM_CREATE: {
         c = (IcoCtx *)((CREATESTRUCTW *)l)->lpCreateParams;
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)c);
@@ -6624,7 +7519,7 @@ static LRESULT CALLBACK IcoProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_COMMAND: {
         int id = LOWORD(w);
-        if (id == ICO_EDIT && HIWORD(w) == EN_CHANGE) IcoPreview(c);
+        if (id == ICO_EDIT && HIWORD(w) == EN_CHANGE) { SetTimer(h, 1, 500, NULL); }
         else if (HIWORD(w) != BN_CLICKED) return 0;
         else if (id >= ICO_FIT0 && id < ICO_FIT0 + 3) { c->fit = id - ICO_FIT0; SegSet(h, ICO_FIT0, 3, c->fit); IcoPreview(c); }
         else if (id == ICO_DARKB) {
@@ -6693,9 +7588,21 @@ static void ShowIconDialog(HWND parent, int i) {
         if (IsUrlStr(c.text)) {
             wsprintfW(nm, L"c_%08x.png", Fnv(c.text) ^ GetTickCount());
             PathCombineW(dst, g_iconDir, nm);
-            lstrcpynW(it->icon_src, dst, 512);
-            it->fav = 0;
-            StartDownload(1, c.text, dst);
+            WCHAR tmp[MAX_PATH + 8];
+            lstrcpyW(tmp, dst); lstrcatW(tmp, L".tmp");
+            DeleteFileW(tmp);
+            BOOL got = (URLDownloadToFileW(NULL, c.text, tmp, 0, NULL) == S_OK);
+            WIN32_FILE_ATTRIBUTE_DATA fa;
+            if (got && GetFileAttributesExW(tmp, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 64)
+                got = MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING);
+            else got = FALSE;
+            if (got) {
+                lstrcpynW(it->icon_src, dst, 512);
+                it->fav = 0;
+                LoadItemIcon(it);
+            } else {
+                MessageBoxW(h, L"图片链接下载失败，请检查链接是否可以直接访问（png / ico / jpg）。", L"设置图标", MB_OK | MB_ICONWARNING);
+            }
         } else if (GetFileAttributesW(c.text) != INVALID_FILE_ATTRIBUTES) {
             wsprintfW(nm, L"c_%08x%s", Fnv(c.text) ^ GetTickCount(), PathFindExtensionW(c.text));
             PathCombineW(dst, g_iconDir, nm);
@@ -6713,6 +7620,108 @@ static void ShowIconDialog(HWND parent, int i) {
         }
         LoadItemIcon(it);
     }
+    ScheduleSave();
+    Kick();
+}
+
+/* ======================= per-web-app browser picker ======================= */
+typedef struct { HWND hw; int choice, ok, done; WCHAR custom[MAX_PATH]; } WebBrowserCtx;
+#define WB_FOLLOW 710
+#define WB_EDGE   711
+#define WB_CHROME 712
+#define WB_FIREFOX 713
+#define WB_CUSTOM 714
+#define WB_BROWSE 715
+#define WB_PATH   716
+
+static LRESULT CALLBACK WebBrowserProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    WebBrowserCtx *c = (WebBrowserCtx *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    LRESULT r;
+    if (m == WM_ERASEBKGND) return DlgErase(h, (HDC)w);
+    if (DlgCommon(m, w, l, &r)) return r;
+    switch (m) {
+    case WM_CREATE: {
+        c = (WebBrowserCtx *)((CREATESTRUCTW *)l)->lpCreateParams;
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)c); c->hw = h;
+        CreateWindowW(L"STATIC", L"为这个网页应用指定启动浏览器", WS_CHILD | WS_VISIBLE, Sc(20), Sc(16), Sc(390), Sc(24), h, NULL, g_inst, NULL);
+        CreateWindowW(L"STATIC", L"选择仅作用于当前网页应用，不会改变其他网页或全局设置。", WS_CHILD | WS_VISIBLE, Sc(20), Sc(42), Sc(410), Sc(22), h, NULL, g_inst, NULL);
+        MkBtn(h, L"跟随全局设置", Sc(20), Sc(82), Sc(190), Sc(38), WB_FOLLOW, 0);
+        MkBtn(h, L"Microsoft Edge", Sc(220), Sc(82), Sc(190), Sc(38), WB_EDGE, 0);
+        MkBtn(h, L"Google Chrome", Sc(20), Sc(130), Sc(190), Sc(38), WB_CHROME, 0);
+        MkBtn(h, L"Mozilla Firefox", Sc(220), Sc(130), Sc(190), Sc(38), WB_FIREFOX, 0);
+        MkBtn(h, L"自定义浏览器…", Sc(20), Sc(184), Sc(190), Sc(36), WB_CUSTOM, 0);
+        CreateWindowW(L"STATIC", c->custom[0] ? c->custom : L"未选择自定义浏览器", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
+                      Sc(20), Sc(232), Sc(410), Sc(24), h, (HMENU)WB_PATH, g_inst, NULL);
+        MkBtn(h, L"浏览 EXE…", Sc(20), Sc(262), Sc(110), Sc(30), WB_BROWSE, 0);
+        MkBtn(h, L"确定", Sc(250), Sc(270), Sc(80), Sc(32), IDOK, BS_DEFPUSHBUTTON);
+        MkBtn(h, L"取消", Sc(340), Sc(270), Sc(80), Sc(32), IDCANCEL, 0);
+        SegSet(h, WB_FOLLOW, 4, c->choice);
+        SetFontAll(h);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (HIWORD(w) != BN_CLICKED) return 0;
+        if (id >= WB_FOLLOW && id <= WB_FIREFOX) {
+            c->choice = id - WB_FOLLOW;
+            SegSet(h, WB_FOLLOW, 4, c->choice);
+        } else if (id == WB_CUSTOM || id == WB_BROWSE) {
+            WCHAR f[MAX_PATH] = L"";
+            if (c->custom[0]) lstrcpynW(f, c->custom, MAX_PATH);
+            OPENFILENAMEW o; ZeroMemory(&o, sizeof o);
+            o.lStructSize = sizeof o; o.hwndOwner = h;
+            o.lpstrFilter = L"浏览器程序（EXE）\0*.exe\0所有文件\0*.*\0";
+            o.lpstrFile = f; o.nMaxFile = MAX_PATH; o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            o.lpstrTitle = L"选择用于打开网页应用的浏览器程序";
+            if (GetOpenFileNameW(&o)) {
+                lstrcpynW(c->custom, f, MAX_PATH); c->choice = 4;
+                SetWindowTextW(GetDlgItem(h, WB_PATH), f);
+                SegSet(h, WB_FOLLOW, 4, -1);
+            }
+        } else if (id == IDOK) {
+            if (c->choice == 4 && (!c->custom[0] || GetFileAttributesW(c->custom) == INVALID_FILE_ATTRIBUTES)) {
+                MessageBoxW(h, L"请先选择有效的浏览器 EXE 文件。", L"MiniDock", MB_OK | MB_ICONINFORMATION); return 0;
+            }
+            c->ok = 1; c->done = 1; DestroyWindow(h);
+        } else if (id == IDCANCEL) { c->done = 1; DestroyWindow(h); }
+        return 0;
+    }
+    case WM_CLOSE: c->done = 1; DestroyWindow(h); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void ShowWebBrowserDialog(HWND parent, int idx) {
+    if (idx < 0 || idx >= nItems || items[idx].type != T_URL) return;
+    Item *it = &items[idx];
+    WebBrowserCtx c; ZeroMemory(&c, sizeof c);
+    if (!it->args[0]) c.choice = 0;
+    else if (!lstrcmpiW(it->args, L"edge")) c.choice = 1;
+    else if (!lstrcmpiW(it->args, L"chrome")) c.choice = 2;
+    else if (!lstrcmpiW(it->args, L"firefox")) c.choice = 3;
+    else { c.choice = 4; lstrcpynW(c.custom, it->args, MAX_PATH); }
+    RECT wa = g_mi.rcWork;
+    RECT r = { 0, 0, Sc(450), Sc(330) };
+    AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST);
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"MiniDockWebBrowser", L"网页应用浏览器",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        (wa.left + wa.right - (r.right-r.left))/2, (wa.top + wa.bottom - (r.bottom-r.top))/2 - Sc(24),
+        r.right-r.left, r.bottom-r.top, parent, NULL, g_inst, &c);
+    if (!h) return;
+    DarkTitleBar(h);
+    if (parent) EnableWindow(parent, FALSE);
+    SetForegroundWindow(h);
+    MSG msg;
+    while (!c.done && GetMessageW(&msg, NULL, 0, 0) > 0)
+        if (!IsDialogMessageW(h, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    if (parent) { EnableWindow(parent, TRUE); SetForegroundWindow(parent); }
+    if (!c.ok || idx >= nItems || items[idx].type != T_URL) return;
+    it = &items[idx];
+    if (c.choice == 0) it->args[0] = 0;
+    else if (c.choice == 1) lstrcpynW(it->args, L"edge", 260);
+    else if (c.choice == 2) lstrcpynW(it->args, L"chrome", 260);
+    else if (c.choice == 3) lstrcpynW(it->args, L"firefox", 260);
+    else lstrcpynW(it->args, c.custom, 260);
     ScheduleSave();
     Kick();
 }
@@ -6897,8 +7906,8 @@ static BOOL ShortcutDialog(HWND parent, Item *out) {
 /* ======================= minimise / restore with a shrink-into-the-dock animation ======================= */
 static HWINEVENTHOOK g_minHook;
 static HWND g_anim, g_animWin;
-static HTHUMBNAIL g_animTh;
 static RECT g_animFrom, g_animTo;
+static RECT g_animLastRect = { -1, -1, -1, -1 };
 static int g_animItem = -1, g_animMode;
 static BOOL g_animBusy, g_animDirect;
 static BOOL g_animFade;      /* icon-fly style: fade + slide instead of resizing every frame */
@@ -6906,104 +7915,6 @@ static BOOL g_fadeLayered;   /* we added WS_EX_LAYERED for the fade and must rem
 static BOOL g_flyTopmost;    /* we raised the window for the flight and must drop it back */
 
 static float AnimEase(float t);
-/* --- genie: the window is captured once and warped down into its dock icon --- */
-static BOOL g_genieOn;
-static GpBitmap *g_genieSrc;
-static HDC g_gnSrcDC;
-static HBITMAP g_gnSrcBmp;
-static HGDIOBJ g_gnSrcOld;
-static BYTE *g_gnSrcBits;
-static int g_genieSW, g_genieSH;
-static HDC g_gnDC;
-static HBITMAP g_gnBmp;
-static HGDIOBJ g_gnOld;
-static BYTE *g_gnBits;
-static GpBitmap *g_gnSurf;
-static GpGraphics *g_gnG;
-static int g_gnW, g_gnH;
-static RECT g_gnRect;
-
-static void GenieFree(void) {
-    if (g_gnG) { GdipDeleteGraphics(g_gnG); g_gnG = NULL; }
-    if (g_gnSurf) { GdipDisposeImage(g_gnSurf); g_gnSurf = NULL; }
-    if (g_gnDC) {
-        if (g_gnOld) SelectObject(g_gnDC, g_gnOld);
-        if (g_gnBmp) DeleteObject(g_gnBmp);
-        DeleteDC(g_gnDC);
-    }
-    g_gnDC = NULL; g_gnBmp = NULL; g_gnOld = NULL; g_gnBits = NULL; g_gnW = g_gnH = 0;
-    if (g_genieSrc) { GdipDisposeImage(g_genieSrc); g_genieSrc = NULL; }
-    if (g_gnSrcDC) {
-        if (g_gnSrcOld) SelectObject(g_gnSrcDC, g_gnSrcOld);
-        if (g_gnSrcBmp) DeleteObject(g_gnSrcBmp);
-        DeleteDC(g_gnSrcDC);
-    }
-    g_gnSrcDC = NULL; g_gnSrcBmp = NULL; g_gnSrcOld = NULL; g_gnSrcBits = NULL;
-    g_genieOn = FALSE;
-}
-
-static BOOL GenieSurface(int w, int h) {
-    if (g_gnSurf && w == g_gnW && h == g_gnH) return TRUE;
-    if (g_gnG) { GdipDeleteGraphics(g_gnG); g_gnG = NULL; }
-    if (g_gnSurf) { GdipDisposeImage(g_gnSurf); g_gnSurf = NULL; }
-    if (g_gnDC) {
-        if (g_gnOld) SelectObject(g_gnDC, g_gnOld);
-        if (g_gnBmp) DeleteObject(g_gnBmp);
-        DeleteDC(g_gnDC);
-    }
-    HDC scr = GetDC(NULL);
-    g_gnDC = CreateCompatibleDC(scr);
-    ReleaseDC(NULL, scr);
-    if (!g_gnDC) return FALSE;
-    BITMAPINFO bi;
-    ZeroMemory(&bi, sizeof bi);
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
-    g_gnBmp = CreateDIBSection(g_gnDC, &bi, DIB_RGB_COLORS, (void **)&g_gnBits, NULL, 0);
-    if (!g_gnBmp) return FALSE;
-    g_gnOld = SelectObject(g_gnDC, g_gnBmp);
-    if (GdipCreateBitmapFromScan0(w, h, w * 4, PXF_PARGB, g_gnBits, &g_gnSurf) != 0) return FALSE;
-    if (GdipGetImageGraphicsContext(g_gnSurf, &g_gnG) != 0) return FALSE;
-    SetupG(g_gnG);
-    g_gnW = w; g_gnH = h;
-    return TRUE;
-}
-
-/* t: 0 = window in place, 1 = collapsed into the dock icon */
-static void GenieFrame(float t) {
-    if (!g_genieOn || !g_genieSrc) return;
-    int bw = g_gnRect.right - g_gnRect.left, bh = g_gnRect.bottom - g_gnRect.top;
-    if (!GenieSurface(bw, bh)) return;
-    float e = AnimEase(t);
-    float winX = (float)(g_animFrom.left - g_gnRect.left), winY = (float)(g_animFrom.top - g_gnRect.top);
-    float winW = (float)(g_animFrom.right - g_animFrom.left), winH = (float)(g_animFrom.bottom - g_animFrom.top);
-    float icx = (float)(g_animTo.left + g_animTo.right) / 2.f - g_gnRect.left;
-    float icy = (float)(g_animTo.top + g_animTo.bottom) / 2.f - g_gnRect.top;
-    float iw = (float)(g_animTo.right - g_animTo.left), ih = (float)(g_animTo.bottom - g_animTo.top);
-    float wcx = winX + winW / 2.f;
-    GdipGraphicsClear(g_gnG, 0);
-    const int N = 40;
-    for (int i = 0; i < N; i++) {
-        float v0 = (float)i / N, v1 = (float)(i + 1) / N;
-        float wTop = winW + (iw - winW) * e;          /* the top edge keeps its width longer */
-        float wBot = winW + (iw - winW) * (e * e);    /* the bottom collapses into the icon first */
-        float wv = wTop + (wBot - wTop) * v1;
-        float cxv = wcx + (icx - wcx) * e * (0.25f + 0.75f * v1);
-        float hTot = winH + (ih - winH) * e;
-        float yd = winY + (icy - ih - winY) * e + v0 * hTot;   /* whole window slides down to the icon */
-        float hd = hTot / N;
-        if (wv < 4.f) wv = 4.f;
-        if (hd < 1.f) hd = 1.f;
-        GdipDrawImageRectRect(g_gnG, g_genieSrc, cxv - wv / 2.f, yd, wv, hd + 1.f,
-                              0, v0 * g_genieSH, (REAL)g_genieSW, (v1 - v0) * g_genieSH, 2, g_attr, NULL, NULL);
-    }
-    POINT pt = { g_gnRect.left, g_gnRect.top };
-    SIZE sz = { bw, bh };
-    POINT src = { 0, 0 };
-    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-    UpdateLayeredWindow(g_anim, NULL, &pt, &sz, g_gnDC, &src, 0, &bf, ULW_ALPHA);
-}
-
 /* Restore a window for the animation. SetWindowPlacement first (it honours "restore to maximised"),
    then ShowWindow, then verify. Some windows ignore a plain SW_SHOWMAXIMIZED while they are still
    finishing their own minimise - that is what made a dock click animate but leave the window minimised. */
@@ -7028,8 +7939,6 @@ static void AnimFinish(void) {
     /* The real window state is committed by the caller at the correct edge of the
        animation.  This routine only releases the hidden animation token and any
        optional legacy DWM resources; it never restores or repositions the app HWND. */
-    if (g_genieOn) GenieFree();
-    if (g_animTh) { DwmUnregisterThumbnail(g_animTh); g_animTh = NULL; }
     if (g_anim) { DestroyWindow(g_anim); g_anim = NULL; }
     if (g_animWin && IsWindow(g_animWin)) {
         if (g_animFade && g_animMode == 1) SetLayeredWindowAttributes(g_animWin, 0, 255, LWA_ALPHA);
@@ -7050,7 +7959,6 @@ static float AnimEase(float t) {
 
 static void AnimFrame(float t) {
     if (!g_anim) return;
-    if (g_genieOn) { GenieFrame(t); return; }
     float e = AnimEase(t);
     if (g_animDirect && g_animWin && IsWindow(g_animWin)) {
         float fw = (float)(g_animFrom.right - g_animFrom.left), fh = (float)(g_animFrom.bottom - g_animFrom.top);
@@ -7075,38 +7983,43 @@ static void AnimFrame(float t) {
         float x1 = (float)g_animTo.left, y1 = (float)g_animTo.top;
         float x = x0 + (x1 - x0) * e, y = y0 + (y1 - y0) * e;
         if (w < 8.f) w = 8.f; if (h < 8.f) h = 8.f;
-        /* Move/resize the real HWND itself. HWND_TOPMOST keeps the flying window above all others. */
-        SetWindowPos(g_animWin, HWND_TOPMOST, (int)(x + 0.5f), (int)(y + 0.5f),
-                     (int)(w + 0.5f), (int)(h + 0.5f),
-                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+        /* Move/resize the real HWND itself. Skip duplicate pixel rectangles: at high refresh
+           rates several adjacent animation samples can round to the same geometry, and redundant
+           SetWindowPos calls force expensive client relayout / DWM work without changing a pixel. */
+        RECT nr = { (LONG)(x + 0.5f), (LONG)(y + 0.5f),
+                    (LONG)(x + 0.5f) + (LONG)(w + 0.5f),
+                    (LONG)(y + 0.5f) + (LONG)(h + 0.5f) };
+        if (nr.left != g_animLastRect.left || nr.top != g_animLastRect.top ||
+            nr.right != g_animLastRect.right || nr.bottom != g_animLastRect.bottom) {
+            SetWindowPos(g_animWin, HWND_TOPMOST, nr.left, nr.top,
+                         nr.right - nr.left, nr.bottom - nr.top,
+                         SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+            g_animLastRect = nr;
+        }
         return;
     }
-    float fw = (float)(g_animFrom.right - g_animFrom.left), fh = (float)(g_animFrom.bottom - g_animFrom.top);
-    float tw = (float)(g_animTo.right - g_animTo.left), th = (float)(g_animTo.bottom - g_animTo.top);
-    float w = fw + (tw - fw) * e, h = fh + (th - fh) * e;
-    float cx0 = (g_animFrom.left + g_animFrom.right) / 2.f, cy0 = (g_animFrom.top + g_animFrom.bottom) / 2.f;
-    float cx1 = (g_animTo.left + g_animTo.right) / 2.f, cy1 = (g_animTo.top + g_animTo.bottom) / 2.f;
-    float cx = cx0 + (cx1 - cx0) * e, cy = cy0 + (cy1 - cy0) * e;
-    if (w < 8) w = 8;
-    if (h < 8) h = 8;
-    SetWindowPos(g_anim, g_hwnd, (int)(cx - w / 2 + 0.5f), (int)(cy - h / 2 + 0.5f), (int)(w + 0.5f), (int)(h + 0.5f), SWP_NOACTIVATE);   /* just below the dock */
-    DWM_THUMBNAIL_PROPERTIES tp;
-    ZeroMemory(&tp, sizeof tp);
-    tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
-    tp.rcDestination.right = (int)(w + 0.5f); tp.rcDestination.bottom = (int)(h + 0.5f);
-    float tt = Clampf(t, 0, 1), op = g_animMode == 0 ? (tt < 0.55f ? 1.f : 1.f - 0.85f * (tt - 0.55f) / 0.45f) : 0.35f + 0.65f * Clampf(tt * 1.8f, 0, 1);
-    tp.opacity = (BYTE)(255 * op);
-    tp.fVisible = TRUE;
-    DwmUpdateThumbnailProperties(g_animTh, &tp);
 }
 
 static int ItemOfWin(HWND h) {
     DWORD key;
     /* separate-window icons know their exact window */
-    for (int i = 0; i < nItems; i++) if ((items[i].type == T_WIN || items[i].type == T_TRAY) && items[i].hwnd == h) return i;
+    for (int i = 0; i < nItems; i++) if (items[i].type == T_WIN && items[i].hwnd == h) return i;
     if (BoundKey(h, &key) >= 0) { int i = ItemOfKey(key); if (i >= 0) return i; }
     WinId w;
     WinIdOf(h, &w);
+    /* WeChat and QQ have special tray-window handling, but their animation target must still
+       be resolved by the exact executable family. IsWeChatItem intentionally includes QQ for
+       shared tray restoration; using it alone here sent WeChat's minimise animation to QQ. */
+    if (IsWeChatExeName(w.exe) || IsQQExeName(w.exe))
+        for (int i = 0; i < nItems; i++) {
+            if (items[i].temp || items[i].type == T_WIN) continue;
+            const WCHAR *ie = items[i].target[0] ? items[i].target : items[i].path;
+            if (ie[0] && SameAppFamily(ie, w.exe)) return i;
+            for (int k = 0; k < items[i].nk; k++) {
+                const WCHAR *ke = items[i].kids[k].target[0] ? items[i].kids[k].target : items[i].kids[k].path;
+                if (ke[0] && SameAppFamily(ke, w.exe)) return i;
+            }
+        }
     for (int i = 0; i < nItems; i++) if (!items[i].temp && items[i].type != T_WIN && ItemMatchAny(&items[i], &w)) return i;
     /* an app that is only shown because it is running (temporary icon) has its icon on the dock too:
        without this the minimise animation flew to the taskbar instead of the dock (a temp icon was skipped) */
@@ -7138,7 +8051,7 @@ static BOOL WindowShownRect(HWND w, RECT *r) {
 
 /* mode 0: shrink the real HWND into the icon; mode 1: grow it out of the icon. */
 static BOOL FlyBegin(HWND w, RECT from, RECT to, int mode, int item) {
-    if (g_anim || g_animBusy || !cfg.minAnim || !w || !IsWindow(w)) return FALSE;
+    if (g_anim || g_animBusy || !MinAnimActive() || !w || !IsWindow(w)) return FALSE;
     /* Keep a private, non-visible animation token so the existing animation lifecycle and
        re-entrancy guards remain intact.  The real application HWND is what moves on screen. */
     g_anim = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
@@ -7146,7 +8059,8 @@ static BOOL FlyBegin(HWND w, RECT from, RECT to, int mode, int item) {
                              NULL, NULL, g_inst, NULL);
     if (!g_anim) return FALSE;
     g_animFrom = from; g_animTo = to; g_animItem = item; g_animMode = mode; g_animWin = w;
-    g_animFade = (cfg.minStyle == 1);   /* 0 = compress (real window scaling), 1 = icon fly (fade + slide) */
+    SetRect(&g_animLastRect, -1, -1, -1, -1);
+    g_animFade = FALSE;   /* 三种模式统一为等比缩放，不再用淡入淡出（淡入会留下透明窗口） */
     g_fadeLayered = FALSE;
     g_flyTopmost = (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
     if (g_animFade) {
@@ -7238,19 +8152,467 @@ static void CommitMinimizeKeepPlacement(HWND w, const WINDOWPLACEMENT *original)
     }
 }
 
-/* click on a window: minimised -> restore, frontmost -> minimise, behind others -> bring to front */
-static HWND g_selfMin;
+static HWND g_selfMin;       /* the window the dock itself is minimising: Explorer's competing hook must ignore it */
 static DWORD g_selfMinTick;
+/* ---- snapshot genie (animation style 3): a bounded-resolution snapshot is folded into the Dock icon.
+   The live application HWND is never resized. Capture failure uses a plain native minimize/restore,
+   never a second compress/fly animation. ---- */
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+#define SNAP_SLOTS 2                 /* only the two most recent minimized windows retain thumbnails */
+#define SNAP_STRIPS 160
+#define SNAP_MAX_W 1280              /* cap cached snapshot memory; 900p is ample for icon-fold animation */
+#define SNAP_MAX_H 720
+typedef struct { HWND w; HBITMAP bmp; BYTE *bits; int bw, bh, srcW, srcH; RECT ins; DWORD tick; } SnapEnt;   /* ins: the visible frame inside the bitmap */
+/* Snapshot captured synchronously at MINIMIZESTART, while the real HWND is still renderable. */
+static SnapEnt g_minPreSnap;
+static RECT g_minPreSnapVis;
+static HWND g_minPreSnapWnd;
+static BOOL g_minPreSnapValid;
+static SnapEnt g_snaps[SNAP_SLOTS];
+typedef struct { HDC dc; HBITMAP bmp; HGDIOBJ old; BYTE *bits; GpBitmap *surf, *src; GpGraphics *g; RECT U; const SnapEnt *se; } SnapRun;
+
+static void SnapFree(SnapEnt *e) { if (e->bmp) DeleteObject(e->bmp); ZeroMemory(e, sizeof *e); }
+static void SnapPurge(void) {
+    for (int i = 0; i < SNAP_SLOTS; i++)
+        if (g_snaps[i].bmp && (!IsWindow(g_snaps[i].w) || !IsIconic(g_snaps[i].w))) SnapFree(&g_snaps[i]);
+}
+static SnapEnt *SnapFind(HWND w) {
+    for (int i = 0; i < SNAP_SLOTS; i++) if (g_snaps[i].bmp && g_snaps[i].w == w) return &g_snaps[i];
+    return NULL;
+}
+static SnapEnt *SnapSlot(HWND w) {
+    SnapEnt *e = SnapFind(w);
+    if (e) { SnapFree(e); return e; }
+    SnapPurge();
+    for (int i = 0; i < SNAP_SLOTS; i++) if (!g_snaps[i].bmp) return &g_snaps[i];
+    e = &g_snaps[0];
+    for (int i = 1; i < SNAP_SLOTS; i++) if (g_snaps[i].tick < e->tick) e = &g_snaps[i];
+    SnapFree(e);
+    return e;
+}
+
+
+
+/* 快速抓取：只从屏幕做一次 BitBlt，不做 PrintWindow、不做重试。用于最小化回调里避免长时间阻塞。 */
+static BOOL SnapGrabFast(HWND w, SnapEnt *e, RECT *vis) {
+    RECT wr;
+    if (!GetWindowRect(w, &wr)) return FALSE;
+    int srcW = wr.right - wr.left, srcH = wr.bottom - wr.top;
+    if (srcW < 80 || srcH < 60 || srcW > 4000 || srcH > 3000) return FALSE;
+    float scale = 1.f;
+    if (srcW > 1280) scale = 1280.f / (float)srcW;
+    if (srcH * scale > 720) scale = 720.f / (float)srcH;
+    int bw = (int)(srcW * scale + 0.5f), bh = (int)(srcH * scale + 0.5f);
+    if (bw < 1 || bh < 1) return FALSE;
+    HDC scr = GetDC(NULL);
+    if (!scr) return FALSE;
+    HDC dc = CreateCompatibleDC(scr);
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bw; bi.bmiHeader.biHeight = -bh; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    BYTE *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(dc); ReleaseDC(NULL, scr); return FALSE; }
+    HGDIOBJ old = SelectObject(dc, bmp);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, NULL);
+    BOOL ok = StretchBlt(dc, 0, 0, bw, bh, scr, wr.left, wr.top, srcW, srcH, SRCCOPY | CAPTUREBLT);
+    ReleaseDC(NULL, scr);
+    if (ok) {
+        int lit = 0;
+        for (int sy = 1; sy <= 6; sy++) for (int sx = 1; sx <= 6; sx++) {
+            int x = bw * sx / 7, y = bh * sy / 7;
+            if ((*(DWORD *)(bits + ((size_t)y * bw + x) * 4) & 0x00FFFFFF) > 0x080808) lit++;
+        }
+        ok = lit >= 3;
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    if (!ok) { DeleteObject(bmp); return FALSE; }
+    e->w = w; e->bmp = bmp; e->bits = bits; e->bw = bw; e->bh = bh;
+    e->srcW = srcW; e->srcH = srcH;
+    e->ins.left = 0; e->ins.top = 0; e->ins.right = bw; e->ins.bottom = bh;
+    e->tick = GetTickCount();
+    if (vis) *vis = wr;
+    return TRUE;
+}
+
+static BOOL SnapGrab(HWND w, SnapEnt *e, RECT *vis) {
+    RECT wr, fb;
+    if (!GetWindowRect(w, &wr)) return FALSE;
+    int srcW = wr.right - wr.left, srcH = wr.bottom - wr.top;
+    if (srcW < 80 || srcH < 60 || srcW > 10000 || srcH > 8000) return FALSE;
+    fb = wr;
+    if (FAILED(DwmGetWindowAttribute(w, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, &fb, sizeof fb)) || fb.right <= fb.left || fb.bottom <= fb.top) fb = wr;
+    if (fb.left < wr.left) fb.left = wr.left;
+    if (fb.top < wr.top) fb.top = wr.top;
+    if (fb.right > wr.right) fb.right = wr.right;
+    if (fb.bottom > wr.bottom) fb.bottom = wr.bottom;
+    /* Keep a bounded DIB even for 4K/8K windows. The genie renderer scales this source smoothly. */
+    float scale = 1.f;
+    if (srcW > SNAP_MAX_W) scale = (float)SNAP_MAX_W / (float)srcW;
+    if (srcH * scale > SNAP_MAX_H) scale = (float)SNAP_MAX_H / (float)srcH;
+    int bw = (int)(srcW * scale + 0.5f), bh = (int)(srcH * scale + 0.5f);
+    if (bw < 1 || bh < 1 || (size_t)bw * (size_t)bh > 921600u) return FALSE;
+    HDC scr = GetDC(NULL);
+    HDC dc = scr ? CreateCompatibleDC(scr) : NULL;
+    if (scr) ReleaseDC(NULL, scr);
+    if (!dc) return FALSE;
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bw; bi.bmiHeader.biHeight = -bh; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    BYTE *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(dc); return FALSE; }
+    HGDIOBJ old = SelectObject(dc, bmp);
+    BOOL ok = FALSE;
+    HWND fg = GetForegroundWindow();
+    BOOL isForeground = fg == w || (fg && GetAncestor(fg, GA_ROOT) == w);
+    /* For the window the user is minimizing, capture the DWM-composited screen image first.
+       This avoids PrintWindow's common TRUE-but-white/blank result with GPU/Qt/DirectComposition apps. */
+    if (isForeground && IsWindowVisible(w) && !IsIconic(w)) {
+        HDC screen = GetDC(NULL);
+        if (screen) {
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, NULL);
+            ok = StretchBlt(dc, 0, 0, bw, bh, screen, wr.left, wr.top, srcW, srcH, SRCCOPY | CAPTUREBLT);
+            ReleaseDC(NULL, screen);
+        }
+    }
+    /* PrintWindow is useful for an occluded window, but avoid a full-size temporary bitmap. */
+    if (!ok && srcW <= SNAP_MAX_W && srcH <= SNAP_MAX_H)
+        ok = PrintWindow(w, dc, PW_RENDERFULLCONTENT);
+    if (ok) {
+        /* Reject black/empty captures. Test both luminance and sample variation, not just one nonzero pixel. */
+        DWORD first = 0; int lit = 0, varied = 0;
+        for (int sy = 1; sy <= 8; sy++) for (int sx = 1; sx <= 8; sx++) {
+            int x = bw * sx / 9, y = bh * sy / 9;
+            DWORD px = *(DWORD *)(bits + ((size_t)y * bw + x) * 4) & 0x00FFFFFF;
+            if (px > 0x080808) lit++;
+            if (!first) first = px; else if (px != first) varied++;
+        }
+        ok = lit >= 4 && (varied >= 2 || isForeground);
+    }
+    if (!ok) { SelectObject(dc, old); DeleteDC(dc); DeleteObject(bmp); return FALSE; }
+    int il = (int)((fb.left - wr.left) * scale + 0.5f);
+    int it = (int)((fb.top - wr.top) * scale + 0.5f);
+    int ir = (int)((fb.right - wr.left) * scale + 0.5f);
+    int ib = (int)((fb.bottom - wr.top) * scale + 0.5f);
+    if (il < 0) il = 0; if (it < 0) it = 0;
+    if (ir > bw) ir = bw; if (ib > bh) ib = bh;
+    if (ir <= il || ib <= it) { SelectObject(dc, old); DeleteDC(dc); DeleteObject(bmp); return FALSE; }
+    for (int y = it; y < ib; y++) {
+        BYTE *row = bits + (size_t)y * bw * 4;
+        for (int x = il; x < ir; x++) row[x * 4 + 3] = 255;
+    }
+    if (g_win11 && !IsZoomed(w)) {
+        int R = MulDiv(8, g_dpi, 96); if (R < 1) R = 1;
+        R = (int)(R * scale + 0.5f); if (R > 0 && R * 2 < bw && R * 2 < bh)
+            for (int cy = 0; cy < R; cy++) for (int cx = 0; cx < R; cx++) {
+                float dx = R - cx - 0.5f, dy = R - cy - 0.5f;
+                if (dx * dx + dy * dy <= (float)R * R) continue;
+                int xs[2] = { il + cx, ir - 1 - cx }, ys[2] = { it + cy, ib - 1 - cy };
+                for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++)
+                    if (xs[a] >= 0 && xs[a] < bw && ys[b] >= 0 && ys[b] < bh) *(DWORD *)(bits + ((size_t)ys[b] * bw + xs[a]) * 4) = 0;
+            }
+    }
+    SelectObject(dc, old); DeleteDC(dc);
+    e->bmp = bmp; e->bits = bits; e->bw = bw; e->bh = bh; e->srcW = srcW; e->srcH = srcH;
+    e->ins.left = il; e->ins.top = it; e->ins.right = ir; e->ins.bottom = ib;
+    *vis = fb;
+    return TRUE;
+}
+
+static void SnapRunFree(SnapRun *r) {
+    if (r->g) GdipDeleteGraphics(r->g);
+    if (r->surf) GdipDisposeImage(r->surf);
+    if (r->src) GdipDisposeImage(r->src);
+    if (r->dc) { if (r->old) SelectObject(r->dc, r->old); }
+    if (r->bmp) DeleteObject(r->bmp);
+    if (r->dc) DeleteDC(r->dc);
+    ZeroMemory(r, sizeof *r);
+}
+static BOOL SnapRunInit(SnapRun *r, const SnapEnt *se, const RECT *U) {
+    ZeroMemory(r, sizeof *r);
+    r->se = se; r->U = *U;
+    int w = U->right - U->left, h = U->bottom - U->top;
+    if (w < 8 || h < 8 || w > 8192 || h > 8192) return FALSE;
+    HDC scr = GetDC(NULL);
+    r->dc = CreateCompatibleDC(scr);
+    ReleaseDC(NULL, scr);
+    if (!r->dc) return FALSE;
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    r->bmp = CreateDIBSection(r->dc, &bi, DIB_RGB_COLORS, (void **)&r->bits, NULL, 0);
+    if (!r->bmp || !r->bits) { SnapRunFree(r); return FALSE; }
+    r->old = SelectObject(r->dc, r->bmp);
+    if (GdipCreateBitmapFromScan0(w, h, w * 4, PXF_PARGB, r->bits, &r->surf) != 0 ||
+        GdipGetImageGraphicsContext(r->surf, &r->g) != 0 ||
+        GdipCreateBitmapFromScan0(se->bw, se->bh, se->bw * 4, PXF_PARGB, se->bits, &r->src) != 0) { SnapRunFree(r); return FALSE; }
+    SetupG(r->g);
+    return TRUE;
+}
+
+/* A one-pixel premultiplied-alpha fringe removes the hard stair-step silhouette produced by
+   UpdateLayeredWindow on diagonal / side-dock edges. This is a cheap local pass over the animation
+   bounds (no full-frame allocation and no change to the captured window content). */
+static void SnapSoftenEdges(BYTE *bits, int stride, int x0, int y0, int w, int h) {
+    if (!bits || stride <= 0 || w < 3 || h < 3) return;
+    for (int y = y0 + 1; y < y0 + h - 1; y++) for (int x = x0 + 1; x < x0 + w - 1; x++) {
+        BYTE *p = bits + ((size_t)y * stride + x) * 4;
+        if (p[3] != 0) continue;
+        BYTE *n[4] = { p - 4, p + 4, p - (size_t)stride * 4, p + (size_t)stride * 4 };
+        for (int k = 0; k < 4; k++) if (n[k][3] > 240) {
+            p[0] = (BYTE)(n[k][0] * 48 / 255); p[1] = (BYTE)(n[k][1] * 48 / 255);
+            p[2] = (BYTE)(n[k][2] * 48 / 255); p[3] = 48; break;
+        }
+    }
+    for (int y = y0 + 1; y < y0 + h - 1; y++) for (int x = x0 + 1; x < x0 + w - 1; x++) {
+        BYTE *p = bits + ((size_t)y * stride + x) * 4;
+        if (p[3] < 240) continue;
+        BYTE *n[4] = { p - 4, p + 4, p - (size_t)stride * 4, p + (size_t)stride * 4 };
+        for (int k = 0; k < 4; k++) if (n[k][3] == 48) {
+            p[0] = (BYTE)(p[0] * 220 / 255); p[1] = (BYTE)(p[1] * 220 / 255);
+            p[2] = (BYTE)(p[2] * 220 / 255); p[3] = 220; break;
+        }
+    }
+}
+
+/* e: 0 = window in place, 1 = folded into the icon. The window is cut into horizontal strips; the strips
+   nearest the icon fold in first, so the window pours into the icon like the macOS genie. Docks on the
+   left / right fold sideways as one piece; the alpha fringe smooths their moving silhouette. */
+static void SnapFrame(SnapRun *r, HWND ov, const RECT *win, const RECT *icon, float e) {
+    GdipSetSmoothingMode(r->g, 4);       /* anti-aliased polygon edges */
+    GdipSetInterpolationMode(r->g, 7);  /* high-quality bicubic scaling */
+    GdipSetPixelOffsetMode(r->g, 4);    /* half-pixel alignment reduces edge shimmer */
+    const SnapEnt *se = r->se;
+    float ww = (float)(win->right - win->left), wh = (float)(win->bottom - win->top);
+    float wcx = win->left + ww / 2.f, wcy = win->top + wh / 2.f;
+    float icx = (icon->left + icon->right) / 2.f, icy = (icon->top + icon->bottom) / 2.f;
+    float iw = (float)(icon->right - icon->left), ih = (float)(icon->bottom - icon->top);
+    if (iw < 8.f) iw = 8.f;
+    if (ih < 8.f) ih = 8.f;
+    BOOL vert = fabsf(icy - wcy) >= fabsf(icx - wcx), down = icy > wcy;
+    int N = vert ? SNAP_STRIPS : 1;   /* thin strips: the funnel's edge stays smooth instead of stepping */
+    float pv[SNAP_STRIPS + 1], ey[SNAP_STRIPS + 1], sx[SNAP_STRIPS], sw2[SNAP_STRIPS];
+    for (int j = 0; j <= N; j++) {
+        float p = e;
+        if (vert) {
+            float lead = down ? (float)j / N : 1.f - (float)j / N;
+            p = Clampf(e * 1.7f - 0.7f * (1.f - lead), 0.f, 1.f);
+        }
+        pv[j] = p;
+        float y0 = win->top + wh * j / N, ty = (icy - ih / 2.f) + ih * j / N;
+        ey[j] = y0 + (ty - y0) * p;
+    }
+    float bx0 = 1e9f, bx1 = -1e9f;
+    for (int i = 0; i < N; i++) {
+        float p = (pv[i] + pv[i + 1]) / 2.f, sm = p * p * (3.f - 2.f * p);
+        sw2[i] = ww + (iw - ww) * sm;
+        if (sw2[i] < 2.f) sw2[i] = 2.f;
+        sx[i] = wcx + (icx - wcx) * sm - sw2[i] / 2.f;
+        if (sx[i] < bx0) bx0 = sx[i];
+        if (sx[i] + sw2[i] > bx1) bx1 = sx[i] + sw2[i];
+    }
+    float by0 = ey[0] < ey[N] ? ey[0] : ey[N], by1 = ey[0] < ey[N] ? ey[N] : ey[0];
+    int bx = (int)floorf(bx0) - 2, by = (int)floorf(by0) - 2, bxe = (int)ceilf(bx1) + 2, bye = (int)ceilf(by1) + 2;
+    if (bx < r->U.left) bx = r->U.left;
+    if (by < r->U.top) by = r->U.top;
+    if (bxe > r->U.right) bxe = r->U.right;
+    if (bye > r->U.bottom) bye = r->U.bottom;
+    int bw = bxe - bx, bh = bye - by;
+    if (bw < 1 || bh < 1) return;
+    GdipSetClipRect(r->g, (REAL)(bx - r->U.left), (REAL)(by - r->U.top), (REAL)bw, (REAL)bh, 0);
+    GdipGraphicsClear(r->g, 0);
+    float srcX = (float)se->ins.left, srcW = (float)(se->ins.right - se->ins.left);
+    float srcY = (float)se->ins.top, srcH = (float)(se->ins.bottom - se->ins.top);
+    for (int i = 0; i < N; i++) {
+        float y = ey[i], hh = ey[i + 1] - ey[i];
+        if (hh < 0.f) { y = ey[i + 1]; hh = -hh; }
+        if (hh < 0.3f) continue;
+        GdipDrawImageRectRect(r->g, r->src, sx[i] - r->U.left, y - r->U.top, sw2[i], hh + 1.6f,
+                              srcX, srcY + srcH * i / N, srcW, srcH / N, 2, g_attr, NULL, NULL);
+    }
+    GdipResetClip(r->g);
+    POINT pt = { bx, by }, sp = { bx - r->U.left, by - r->U.top };
+    SnapSoftenEdges(r->bits, r->U.right - r->U.left, sp.x, sp.y, bw, bh);
+    SIZE sz = { bw, bh };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(ov, NULL, &pt, &sz, r->dc, &sp, 0, &bf, ULW_ALPHA);
+}
+
+static HWND SnapOverlay(void) {
+    HWND ov = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                              CLS_ANIM, L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, g_inst, NULL);
+    return ov;
+}
+static float SnapMs(void) {
+    int ms = cfg.animSpeed + 100;       /* the original opening speed felt abrupt */
+    if (ms < 280) ms = 280;
+    if (ms > 1200) ms = 1200;
+    return (float)ms;
+}
+
+/* v-synced loop; dir 0: fold (e = ease), dir 1: unfold (e = 1 - ease) */
+static void SnapPlay(SnapRun *r, HWND ov, const RECT *win, const RECT *icon, int dir) {
+    LARGE_INTEGER fq, t0, t;
+    QueryPerformanceFrequency(&fq);
+    QueryPerformanceCounter(&t0);
+    float ms = SnapMs();
+    for (;;) {
+        QueryPerformanceCounter(&t);
+        float el = (float)((double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart) / ms;
+        if (el >= 1.f) break;
+        float k = AnimEase(el);
+        SnapFrame(r, ov, win, icon, dir ? 1.f - k : k);
+        if (FAILED(DwmFlush())) Sleep(8);
+    }
+    SnapFrame(r, ov, win, icon, dir ? 0.f : 1.f);
+}
+
+/* ---- 最小化前预截图 ----
+   MINIMIZESTART 是异步（OUTOFCONTEXT）送达的：回调执行时系统已经把窗口最小化，窗口内容无法再截取，
+   魔灯动画拿不到图片就退化成“窗口直接消失”。所以在用户按下标题栏右上角按钮的瞬间（窗口仍然可见）先截一张图。 */
+static DWORD g_minPreTick;
+static HHOOK g_msHook;
+static void PreCapDrop(void) {
+    HWND old = g_minPreSnapWnd;
+    SnapFree(&g_minPreSnap);
+    g_minPreSnapValid = FALSE; g_minPreSnapWnd = NULL;
+    if (old && IsWindow(old)) DisableTransitions(old, FALSE);
+}
+static void PreCapture(HWND w) {
+    if (!w || !g_hwnd || !MinAnimActive() || cfg.minStyle != 1 || g_anim || g_animBusy || HideAmt() > 0.5f) return;
+    if (!IsWindow(w) || IsIconic(w) || !IsWindowVisible(w) || w == g_hwnd || w == g_hset || w == g_sb || w == g_lpWnd || !IsAppWindow(w)) return;
+    if (g_minPreSnapValid && g_minPreSnapWnd == w && GetTickCount() - g_minPreTick < 250) return;
+    HWND old = g_minPreSnapWnd;
+    SnapFree(&g_minPreSnap);
+    g_minPreSnapValid = SnapGrab(w, &g_minPreSnap, &g_minPreSnapVis);
+    g_minPreSnapWnd = g_minPreSnapValid ? w : NULL;
+    g_minPreTick = GetTickCount();
+    if (old && old != w && IsWindow(old)) DisableTransitions(old, FALSE);
+    if (g_minPreSnapValid) { DisableTransitions(w, TRUE); SetTimer(g_hwnd, T_PREFREE, 12000, NULL); }
+    else DisableTransitions(w, FALSE);
+}
+static LRESULT CALLBACK PreMouseProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && wp == WM_LBUTTONDOWN && cfg.minStyle == 1) {
+        const MSLLHOOKSTRUCT *ms = (const MSLLHOOKSTRUCT *)lp;
+        HWND tw = WindowFromPoint(ms->pt);
+        RECT r;
+        if (tw) tw = GetAncestor(tw, GA_ROOT);
+        /* 只在标题栏右上角（最小化 / 最大化 / 关闭按钮一带）按下时才截图 */
+        if (tw && GetWindowRect(tw, &r) && ms->pt.y <= r.top + MulDiv(48, g_dpi, 96) &&
+            ms->pt.x >= r.right - MulDiv(190, g_dpi, 96) && ms->pt.x <= r.right - MulDiv(50, g_dpi, 96))
+            PreCapture(tw);
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static BOOL SnapMinimize(HWND w, int idx, const RECT *icon) {
+    SnapEnt tmp;
+    RECT vis, U;
+    ZeroMemory(&tmp, sizeof tmp);
+    if (g_minPreSnapValid && g_minPreSnapWnd == w && g_minPreSnap.bmp) {
+        tmp = g_minPreSnap;
+        vis = g_minPreSnapVis;
+        ZeroMemory(&g_minPreSnap, sizeof g_minPreSnap);
+        g_minPreSnapValid = FALSE;
+        g_minPreSnapWnd = NULL;
+    } else if (!SnapGrab(w, &tmp, &vis)) return FALSE;
+    WINDOWPLACEMENT original = { sizeof original };
+    BOOL havePl = GetWindowPlacement(w, &original);
+    UnionRect(&U, &vis, icon);
+    InflateRect(&U, 4, 4);
+    SnapRun run;
+    HWND ov = SnapOverlay();
+    if (!ov || !SnapRunInit(&run, &tmp, &U)) { if (ov) DestroyWindow(ov); DeleteObject(tmp.bmp); return FALSE; }
+    g_animBusy = TRUE;
+    SnapFrame(&run, ov, &vis, icon, 0.f);   /* identical to the window: nothing visibly changes yet */
+    SetWindowPos(ov, g_hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    DwmFlush();
+    DisableTransitions(w, TRUE);
+    g_selfMin = w; g_selfMinTick = GetTickCount();
+    CommitMinimizeKeepPlacement(w, havePl ? &original : NULL);   /* the real window leaves while the photo stays */
+    SnapPlay(&run, ov, &vis, icon, 0);
+    DestroyWindow(ov);
+    SnapRunFree(&run);
+    g_animBusy = FALSE;
+    SnapEnt *slot = SnapSlot(w);
+    *slot = tmp; slot->w = w; slot->tick = GetTickCount();
+    if (idx >= 0 && idx < nItems && cfg.bounce) { items[idx].bounce = GetTickCount() | 1; Kick(); }
+    LogEvent(L"minimize-snapshot", (DWORD)(idx < 0 ? 0 : idx));
+    return TRUE;
+}
+
+static BOOL SnapRestore(HWND w, int idx, const RECT *icon) {
+    SnapEnt *se = SnapFind(w);
+    if (!se || !IsIconic(w)) return FALSE;
+    RECT r, vis, U;
+    BOOL max = FALSE;
+    WINDOWPLACEMENT original = { sizeof original };
+    if (GetWindowPlacement(w, &original)) max = (original.flags & WPF_RESTORETOMAXIMIZED) != 0;
+    if (!WindowShownRect(w, &r)) return FALSE;
+    int srcW = se->srcW > 0 ? se->srcW : se->bw, srcH = se->srcH > 0 ? se->srcH : se->bh;
+    int il = MulDiv(se->ins.left, srcW, se->bw), it = MulDiv(se->ins.top, srcH, se->bh);
+    int ir = MulDiv(se->ins.right, srcW, se->bw), ib = MulDiv(se->ins.bottom, srcH, se->bh);
+    vis.left = r.left + il; vis.top = r.top + it;
+    vis.right = r.right - (srcW - ir); vis.bottom = r.bottom - (srcH - ib);
+    if (vis.right - vis.left < 80 || vis.bottom - vis.top < 60) return FALSE;
+    UnionRect(&U, &vis, icon);
+    InflateRect(&U, 4, 4);
+    SnapRun run;
+    HWND ov = SnapOverlay();
+    if (!ov || !SnapRunInit(&run, se, &U)) { if (ov) DestroyWindow(ov); return FALSE; }
+    g_animBusy = TRUE;
+    SnapFrame(&run, ov, &vis, icon, 1.f);   /* start folded inside the icon */
+    SetWindowPos(ov, g_hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SnapPlay(&run, ov, &vis, icon, 1);
+    /* the real window comes back only now, underneath the finished photo; the photo goes after it has painted */
+    DisableTransitions(w, TRUE);
+    RestoreWindowForAnimation(w, max);
+    SetForegroundWindow(w);
+    for (int k = 0; k < 4; k++) { DwmFlush(); if (!IsIconic(w) && k >= 2) break; }
+    if (IsIconic(w)) { ShowWindow(w, SW_RESTORE); DwmFlush(); }
+    SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);   /* 不透明，避免残留透明层 */
+    InvalidateRect(w, NULL, TRUE); UpdateWindow(w); DwmFlush();
+    DestroyWindow(ov);
+    SnapRunFree(&run);
+    SnapFree(se);
+    g_animBusy = FALSE;
+    LogEvent(L"restore-snapshot", (DWORD)(idx < 0 ? 0 : idx));
+    return TRUE;
+}
+
+/* click on a window: minimised -> restore, frontmost -> minimise, behind others -> bring to front */
 static void ToggleWindowIdx(HWND w, int idx) {
     LogEvent(IsIconic(w) ? L"window-restore-request" : L"window-toggle-request", (DWORD)(idx < 0 ? 0 : idx));
     RECT icon = { 0, 0, 0, 0 };
     if (idx >= 0) IconScreenRect(idx, &icon);
+    BOOL snapOk = MinAnimActive() && idx >= 0 && !g_anim && !g_animBusy && (icon.right - icon.left) > 4 && (icon.bottom - icon.top) > 4;
+    BOOL snapAvail = snapOk && cfg.minStyle == 1 && SnapFind(w) != NULL;   /* 已有最小化快照：恢复也走同一张快照，比例一致 */
     if (IsIconic(w)) {
+        if (snapAvail && SnapRestore(w, idx, &icon)) return;
+        if (MinAnimActive() && cfg.minStyle == 1) {
+            /* Genie is an exclusive mode: if a snapshot cannot be restored, restore plainly;
+               never substitute the old compress/fly animation. */
+            WINDOWPLACEMENT plain = { sizeof plain };
+            BOOL maxPlain = GetWindowPlacement(w, &plain) && (plain.flags & WPF_RESTORETOMAXIMIZED);
+            RestoreWindowForAnimation(w, maxPlain);
+            SetForegroundWindow(w);
+            DisableTransitions(w, FALSE);
+            return;
+        }
         RECT target = {0};
         BOOL max = FALSE;
         WINDOWPLACEMENT original = { sizeof original };
         if (GetWindowPlacement(w, &original)) max = (original.flags & WPF_RESTORETOMAXIMIZED) != 0;
-        BOOL canFly = cfg.minAnim && idx >= 0 &&
+        BOOL canFly = MinAnimActive() && idx >= 0 &&
                       (icon.right - icon.left) > 4 && (icon.bottom - icon.top) > 4;
         if (canFly && FlyBegin(w, icon, icon, 1, idx)) {
             if (!PrepareRestoreAtIcon(w, icon, max, &target)) {
@@ -7263,7 +8625,7 @@ static void ToggleWindowIdx(HWND w, int idx) {
             /* Use the actual outer rectangle captured after restore; this removes the DWM-frame
                offset that previously made the thumbnail and the real window disagree. */
             g_animTo = target;
-            BOOL fade = g_animFade;
+            BOOL fade = g_animFade, weLayer = g_fadeLayered;
             FlyRun((float)(cfg.animSpeed < 200 ? 200 : cfg.animSpeed > 1000 ? 1000 : cfg.animSpeed));
             original.length = sizeof original;
             original.showCmd = max ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
@@ -7273,7 +8635,12 @@ static void ToggleWindowIdx(HWND w, int idx) {
                 if (max) {
                     SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
                     SetWindowPlacement(w, &original);
-                    for (int k = 1; k <= 6; k++) { SetLayeredWindowAttributes(w, 0, (BYTE)(255 * k / 6), LWA_ALPHA); Sleep(10); }
+                }
+                /* 关键：恢复后必须把不透明度还原并去掉临时分层样式，否则窗口会停在“透明且点不到”的状态 */
+                SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);
+                if (weLayer) {
+                    LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
+                    if (ex & WS_EX_LAYERED) SetWindowLongW(w, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
                 }
             } else if (max) {
                 /* one SetWindowPlacement does placement + maximise; a second ShowWindow(SW_MAXIMIZE)
@@ -7281,6 +8648,8 @@ static void ToggleWindowIdx(HWND w, int idx) {
                 SetWindowPlacement(w, &original);
             }
             SetForegroundWindow(w);
+            SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);
+            InvalidateRect(w, NULL, TRUE); UpdateWindow(w); DwmFlush();
             LogEvent(L"restore-flyout-start", (DWORD)idx);
         } else {
             RestoreWindowForAnimation(w, max);
@@ -7290,12 +8659,14 @@ static void ToggleWindowIdx(HWND w, int idx) {
     } else {
         HWND fg = GetForegroundWindow();
         if (fg && (fg == w || GetAncestor(fg, GA_ROOT) == w)) {
+            if (snapOk && cfg.minStyle == 1 && SnapMinimize(w, idx, &icon)) return;
+            /* 没有可用快照时不再“直接消失”：三种模式统一走 FlyBegin 缩放/飞入动画 */
             RECT r;
             WINDOWPLACEMENT original = { sizeof original };
             BOOL havePlacement = GetWindowPlacement(w, &original);
-            BOOL fly = idx >= 0 && cfg.minAnim && WindowShownRect(w, &r) &&
+            BOOL fly = idx >= 0 && MinAnimActive() && WindowShownRect(w, &r) &&
                        (icon.right-icon.left)>4 && (icon.bottom-icon.top)>4 && FlyBegin(w, r, icon, 0, idx);
-            if (cfg.minAnim) DisableTransitions(w, TRUE);
+            if (MinAnimActive()) DisableTransitions(w, TRUE);
             g_selfMin = w; g_selfMinTick = GetTickCount(); /* suppress Explorer's competing minimize hook */
             BOOL fade = fly && g_animFade, weLayer = fly && g_fadeLayered;
             if (fly) FlyRun((float)(cfg.animSpeed < 200 ? 200 : cfg.animSpeed > 1000 ? 1000 : cfg.animSpeed));
@@ -7317,6 +8688,9 @@ static BOOL ToggleApp(const Item *it) {
     TopCtx c = { it, 0, it->type == T_URL, NULL };
     if (c.isUrl) c.key = ItemKey(it);
     EnumWindows(TopProc, (LPARAM)&c);
+    /* Some messengers/music clients keep their main HWND hidden while the tray icon remains alive.
+       Match by executable path, not the mutable window title, before ShellExecute can create a second login. */
+    if (!c.first && !c.isUrl && !IsShellExplorerExe(it->target[0] ? it->target : it->path) && RevealHiddenWindow(it)) return TRUE;
     if (!c.first) return FALSE;
     int idx = (int)(it - items);
     ToggleWindowIdx(c.first, (idx >= 0 && idx < nItems) ? idx : ItemOfWin(c.first));
@@ -7332,26 +8706,75 @@ static RECT g_minRect;
 static DWORD g_minTick;
 static WINDOWPLACEMENT g_minPlacement;
 static BOOL g_minPlacementValid;
+static BOOL g_minUseSnap;
 static void CALLBACK MinProc(HWINEVENTHOOK hk, DWORD ev, HWND w, LONG idObj, LONG idChild, DWORD tid, DWORD ms) {
-    if (ev != EVENT_SYSTEM_MINIMIZESTART || idObj != OBJID_WINDOW || !w || g_anim || g_animBusy || !cfg.minAnim || HideAmt() > 0.5f) return;
+    if (ev != EVENT_SYSTEM_MINIMIZESTART || idObj != OBJID_WINDOW || !w || g_anim || g_animBusy || !MinAnimActive() || HideAmt() > 0.5f) return;
     if (w == g_selfMin && GetTickCount() - g_selfMinTick < 3000) { g_selfMin = NULL; return; }
     if (!IsAppWindow(w) || w == g_hwnd || w == g_hset) return;
     int idx = ItemOfWin(w);
+    if (idx < 0) {
+        /* 没有固定图标的应用（例如资源管理器窗口）也要走 Dock 飞入动画：
+           选距离窗口底边中点最近的 Dock 图标作为飞入目标，而不是退回系统自带动画。 */
+        RECT wr;
+        if (GetWindowRect(w, &wr)) {
+            long long best = -1;
+            int bi = -1;
+            POINT tp = { (wr.left + wr.right) / 2, wr.bottom };
+            WCHAR wexe[MAX_PATH] = L"";
+            ExeOfWindow(w, wexe);
+            const WCHAR *wbase = PathFindFileNameW(wexe);
+            /* 先找同一程序在 Dock 上的图标（含运行时临时图标），飞向它才符合直觉 */
+            for (int i = 0; i < nItems; i++) {
+                if (items[i].type == T_SEP) continue;
+                const WCHAR *p = items[i].target[0] ? items[i].target : items[i].path;
+                if (!p[0]) continue;
+                if (!lstrcmpiW(PathFindFileNameW(p), wbase)) { bi = i; best = 0; break; }
+            }
+            for (int i = 0; i < nItems && bi < 0; i++) {
+                if (items[i].type == T_SEP) continue;
+                RECT ir;
+                IconScreenRect(i, &ir);
+                if (ir.right <= ir.left || ir.bottom <= ir.top) continue;
+                long long dx = (ir.left + ir.right) / 2 - tp.x;
+                long long dy = (ir.top + ir.bottom) / 2 - tp.y;
+                long long d = dx * dx + dy * dy;
+                if (best < 0 || d < best) { best = d; bi = i; }
+            }
+            idx = bi;
+        }
+    }
     if (idx < 0) return;
     RECT r;
     if (!WindowShownRect(w, &r)) return;
     g_minPlacement.length = sizeof g_minPlacement;
     g_minPlacementValid = GetWindowPlacement(w, &g_minPlacement);
-    /* Create the overlay now so it covers the window before the system minimise animation starts, but
-       keep the blocking frame loop out of this WinEvent callback. */
-    if (cfg.minAnim) DisableTransitions(w, TRUE);
+    /* Capture before hiding the real HWND. PrintWindow on a hidden HWND often returns an empty/black
+       bitmap, which made the Genie effect fail and fall through to a different animation. */
+    BOOL snapMode = (cfg.minStyle == 1); g_minUseSnap = snapMode;
+    if (snapMode) {
+        BOOL have = g_minPreSnapValid && g_minPreSnapWnd == w && GetTickCount() - g_minPreTick < 8000;
+        if (!have && !IsIconic(w)) {
+            /* 神奇效果必须有一张窗口快照：这里按参考版做法完整抓一次（含 PrintWindow 兜底），
+               保证“沙漏 / 倒三角”折叠动画真正可用，而不是退化成压缩缩放。 */
+            SnapFree(&g_minPreSnap);
+            g_minPreSnapValid = SnapGrab(w, &g_minPreSnap, &g_minPreSnapVis);
+            if (g_minPreSnapValid) { g_minPreSnapWnd = w; g_minPreTick = GetTickCount(); have = TRUE; }
+        }
+        if (!have) snapMode = FALSE;
+    }
+    g_minUseSnap = snapMode;   /* 必须与最终选择一致，否则会在没有快照时走错分支 */
+    /* Keep the blocking frame loop out of this WinEvent callback. */
+    if (MinAnimActive()) DisableTransitions(w, TRUE);
     RECT icon;
     IconScreenRect(idx, &icon);
-    if (FlyBegin(w, r, icon, 0, idx)) {
+    BOOL queued = snapMode ? TRUE : FlyBegin(w, r, icon, 0, idx);
+    if (queued) {
         g_minPend = w; g_minIdx = idx; g_minRect = r; g_minTick = GetTickCount();
-        /* Cancel Explorer's competing minimise transition while the Dock overlay
-           plays.  WM_APP_MINANIM commits the real minimise after the fly-in. */
-        ShowWindow(w, SW_SHOWNOACTIVATE);
+        /* Cancel Explorer's competing minimise transition without ever showing the real HWND again.
+           Re-showing it here creates the one-frame flash reported by users. The hidden live HWND remains
+           valid for PrintWindow in the posted message-loop handler; its placement was saved above. */
+        SetWindowPos(w, NULL, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
         PostMessageW(g_hwnd, WM_APP_MINANIM, 0, 0);
     } else { g_minPlacementValid = FALSE; DisableTransitions(w, FALSE); }
 }
@@ -7363,7 +8786,10 @@ static void CALLBACK FgProc(HWINEVENTHOOK hk, DWORD ev, HWND w, LONG idObj, LONG
     SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     /* Mark the app's window while it is still on screen: a minimise later must not play the system
        "fly to the taskbar" animation next to the dock's own animation (that looked like two windows). */
-    if (cfg.minAnim && w && w != g_hset && w != g_sb && w != g_lpWnd) DisableTransitions(w, TRUE);
+    if (MinAnimActive() && w && w != g_hset && w != g_sb && w != g_lpWnd) {
+        MinPreDis(w);
+        if (cfg.minStyle == 1) SetTimer(g_hwnd, T_PRECAP, 400, NULL);   /* 键盘等方式最小化时也有预截图可用 */
+    }
 }
 
 static void SetMinHook(BOOL on) {
@@ -7374,7 +8800,12 @@ static void SetMinHook(BOOL on) {
         /* the window that is already in front when the dock starts must not play the system
            "fly to the taskbar" minimise animation either */
         HWND fg = GetForegroundWindow();
-        if (fg && fg != g_hwnd && fg != g_hset) DisableTransitions(fg, TRUE);
+        if (fg && fg != g_hwnd && fg != g_hset) MinPreDis(fg);
+    }
+    {
+        BOOL wantMs = on && cfg.minStyle == 1;
+        if (wantMs && !g_msHook) g_msHook = SetWindowsHookExW(WH_MOUSE_LL, PreMouseProc, g_inst, 0);
+        else if (!wantMs && g_msHook) { UnhookWindowsHookEx(g_msHook); g_msHook = NULL; PreCapDrop(); }
     }
     if (!on) RestoreTransitions();
 }
@@ -7528,7 +8959,7 @@ static float PopBlurOp(void) { float v = cfg.sbPopBlur < 0 ? 0.f : cfg.sbPopBlur
 static void PopPaint(PopCtx *c, HWND h) {
     GpGraphics *g = c->cv.g;
     GdipGraphicsClear(g, 0);
-    BOOL frost = cfg.sbPopFrost && c->frost.gp != NULL;
+    BOOL frost = cfg.groupFrost && !EcoActive() && c->frost.gp != NULL;
     if (frost) FrostSnapPaint(g, &c->frost, PM, PM, (float)(c->W - 2 * PM), (float)(c->H - 2 * PM), 22.f, PopBlurOp());
     int gp = cfg.grpOpacity < 20 ? 20 : cfg.grpOpacity > 100 ? 100 : cfg.grpOpacity;
     int al = (frost ? 150 : 255) * gp / 100;
@@ -7609,7 +9040,7 @@ static void PopRun(const RECT *anchor, int W, int H, PopCtx *c) {
     busy = h;
     SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)c);
     c->scr.left = c->px + PM; c->scr.top = c->py + PM; c->scr.right = c->px + W - PM; c->scr.bottom = c->py + H - PM;
-    if (cfg.sbPopFrost) FrostSnapGrab(&c->frost, &c->scr);
+    if (cfg.sbPopFrost && !EcoActive()) FrostSnapGrab(&c->frost, &c->scr);
     c->alpha = 0; c->dy = 18 * (cfg.edge == E_TOP ? -1 : 1); c->t0 = GetTickCount();
     PopPaint(c, h);
     ShowWindow(h, SW_SHOWNA);
@@ -7856,10 +9287,15 @@ typedef struct {
     int hover, mute, energy, vol, bri, drag;
     int n, id[9];
     int wired, dragIdx, pressIdx, moved;
-    RECT tile[9], vs, bs;
+    RECT tile[9], top[4], circle[8], rec[4], vs, bs;
+    int topOrder[4];
+    int dragKind, dragSrc, dragDst, pressKind, pressPX, pressPY, pressActive;
+    DWORD pressTick;
+    int activeSlider; /* 0 none, 1 volume, 2 brightness */
 } CcU;
 static void CcOrderLoad(int out[8]);
 static void CcOrderSave(const int in[8]);
+static void CcTopSave(const int in[4]);
 
 static int g_ccVol = 50;
 static int g_ccBri = -1;
@@ -7880,51 +9316,35 @@ static BOOL CcEnergyIsSaver(void) {
     return saver;
 }
 
-/* Switch the active Windows power scheme through the documented power API; verify by reading it back. */
-static BOOL CcEnergySet(BOOL on) {
-    typedef DWORD (WINAPI *PFN_PowerSetActiveScheme)(HKEY, GUID *);
-    GUID sav = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
-    GUID bal = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
-    BOOL ok = FALSE;
-    HMODULE hp = LoadLibraryW(L"powrprof.dll");
-    if (hp) {
-        PFN_PowerSetActiveScheme fn = (PFN_PowerSetActiveScheme)GetProcAddress(hp, "PowerSetActiveScheme");
-        if (fn) ok = fn(NULL, on ? &sav : &bal) == ERROR_SUCCESS;
-        FreeLibrary(hp);
-    }
-    if (!ok) {
-        WCHAR args[96];
-        wsprintfW(args, L"/setactive %s", on ? L"SCHEME_MIN" : L"SCHEME_BALANCED");
-        STARTUPINFOW si; PROCESS_INFORMATION pi;
-        ZeroMemory(&si, sizeof si); si.cb = sizeof si;
-        WCHAR cmd[MAX_PATH + 32];
-        UINT n = GetSystemDirectoryW(cmd, MAX_PATH);
-        if (n > 0 && n < MAX_PATH - 16) {
-            lstrcatW(cmd, L"\\powercfg.exe");
-            if (CreateProcessW(cmd, args, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 3000);
-                DWORD ec = 1;
-                GetExitCodeProcess(pi.hProcess, &ec);
-                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-                ok = ec == 0;
+
+static BOOL CcBtOn(void) {
+    BLUETOOTH_FIND_RADIO_PARAMS p; p.dwSize = sizeof(p);
+    HANDLE radio = NULL; BOOL on = FALSE;
+    HBLUETOOTH_RADIO_FIND f = BluetoothFindFirstRadio(&p, &radio);
+    if (f) {
+        do {
+            if (radio) {
+                if (BluetoothIsConnectable(radio)) on = TRUE;
+                CloseHandle(radio);
             }
-        }
+        } while (BluetoothFindNextRadio(f, &radio));
+        BluetoothFindRadioClose(f);
     }
-    for (int i = 0; i < 12; i++) {
-        if (CcEnergyIsSaver() == on) return TRUE;
-        Sleep(50);
-    }
-    return FALSE;
+    return on;
 }
 static ARGB CcAccent(void) {
     int r, g_, b;
-    HsvRgb(g_accH, 0.72f, 0.95f, &r, &g_, &b);
+    HsvRgb(g_accH, 0.52f, 0.90f, &r, &g_, &b);
+    return ARGBC(255, r, g_, b);
+}
+static ARGB CcAccentOn(void) {   /* 开启状态：更低饱和度/亮度，避免刺眼 */
+    int r, g_, b;
+    HsvRgb(g_accH, 0.40f, 0.66f, &r, &g_, &b);
     return ARGBC(255, r, g_, b);
 }
 
 /* ---- brightness through the monitor DDC API (no admin, no WMI) ---- */
 typedef struct { HANDLE h; WCHAR desc[128]; } CcMon;
-static HMODULE g_dxva;
 static BOOL (WINAPI *pMonCount)(HMONITOR, LPDWORD);
 static BOOL (WINAPI *pMonGet)(HMONITOR, DWORD, CcMon *);
 static BOOL (WINAPI *pMonFree)(DWORD, CcMon *);
@@ -7992,53 +9412,163 @@ static BOOL CcEthUp(void) {
 }
 
 static void CcGlyph(GpGraphics *g, int kind, float x, float y, float s, ARGB c) {
-    GpPen *p;
-    GdipCreatePen1(c, s * 0.13f, 2, &p);   /* bolder, consistent stroke weight */
+    GpPen *p = NULL;
+    GdipCreatePen1(c, s * 0.105f, 2, &p);
+    GdipSetPenStartCap(p, 2); GdipSetPenEndCap(p, 2); GdipSetPenLineJoin(p, 2);
+    float cx = x + s * 0.5f, cy = y + s * 0.5f;
     switch (kind) {
-    case 0: MIcoWifi(g, x + s / 2, y + s / 2, s, c); break;
-    case 1: MIcoBt(g, x + s / 2, y + s / 2, s, c); break;
-    case 2:   /* crescent moon (two arcs, not a "C") */
-        GdipDrawArc(g, p, x + s * 0.06f, y + s * 0.06f, s * 0.88f, s * 0.88f, -25, 260);
-        GdipDrawArc(g, p, x + s * 0.24f, y + s * 0.02f, s * 0.86f, s * 0.86f, 175, -125);
+    case 0:   /* Wi-Fi：三段弧 + 圆点 */
+        FillRR(g, c, cx - s*0.055f, y + s*0.70f, s*0.11f, s*0.11f, s*0.055f);
+        GdipDrawArc(g, p, x + s*0.16f, y + s*0.34f, s*0.68f, s*0.58f, 205, 130);
+        GdipDrawArc(g, p, x + s*0.28f, y + s*0.46f, s*0.44f, s*0.38f, 205, 130);
+        GdipDrawArc(g, p, x + s*0.39f, y + s*0.58f, s*0.22f, s*0.18f, 205, 130);
         break;
-    case 3:   /* location pin */
-        GdipDrawEllipse(g, p, x + s * 0.20f, y + s * 0.12f, s * 0.60f, s * 0.60f);
-        FillRR(g, c, x + s * 0.45f, y + s * 0.37f, s * 0.12f, s * 0.12f, s * 0.06f);
-        GdipDrawLine(g, p, x + s * 0.38f, y + s * 0.66f, x + s * 0.50f, y + s * 0.94f);
-        GdipDrawLine(g, p, x + s * 0.62f, y + s * 0.66f, x + s * 0.50f, y + s * 0.94f);
+    case 1:   /* 蓝牙符 */
+        GdipDrawLine(g,p,cx,y+s*0.08f,cx,y+s*0.92f);
+        GdipDrawLine(g,p,cx,y+s*0.08f,x+s*0.70f,y+s*0.32f);
+        GdipDrawLine(g,p,x+s*0.70f,y+s*0.32f,cx,y+s*0.50f);
+        GdipDrawLine(g,p,cx,y+s*0.50f,x+s*0.70f,y+s*0.70f);
+        GdipDrawLine(g,p,x+s*0.70f,y+s*0.70f,cx,y+s*0.92f);
+        GdipDrawLine(g,p,cx,y+s*0.50f,x+s*0.30f,y+s*0.32f);
+        GdipDrawLine(g,p,cx,y+s*0.50f,x+s*0.30f,y+s*0.70f);
         break;
-    case 4: MIcoVol(g, x + s / 2, y + s / 2, s, c); break;
-    case 10: MIcoVolMute(g, x + s / 2, y + s / 2, s, c); break;   /* muted */
-    case 5:   /* gear */
-        GdipDrawEllipse(g, p, x + s * 0.24f, y + s * 0.24f, s * 0.52f, s * 0.52f);
-        for (int i = 0; i < 4; i++) {
-            float a = (float)i * 3.14159f / 2.f;
-            GdipDrawLine(g, p, x + s * 0.50f + cosf(a) * s * 0.34f, y + s * 0.50f + sinf(a) * s * 0.34f,
-                         x + s * 0.50f + cosf(a) * s * 0.46f, y + s * 0.50f + sinf(a) * s * 0.46f);
+    case 2: { /* 月牙：实心 */
+        GpPath *path = NULL; GdipCreatePath(0, &path);
+        GdipAddPathArc(path, x+s*0.10f, y+s*0.06f, s*0.80f, s*0.88f, 60, 300);
+        GdipAddPathArc(path, x+s*0.30f, y+s*0.02f, s*0.80f, s*0.92f, 150, -140);
+        GdipClosePathFigure(path);
+        GpBrush *br = NULL; GdipCreateSolidFill(c, &br);
+        GdipFillPath(g, br, path);
+        GdipDeleteBrush(br); GdipDeletePath(path);
+        break;
+    }
+    case 3: { /* 定位：实心水滴 + 孔 */
+        GpBrush *br = NULL; GdipCreateSolidFill(c, &br);
+        GdipFillEllipse(g, br, cx - s*0.26f, y + s*0.08f, s*0.52f, s*0.52f);
+        GdipDeleteBrush(br);
+        GpPen *tp = NULL; GdipCreatePen1(c, s*0.17f, 2, &tp);
+        GdipSetPenStartCap(tp, 2); GdipSetPenEndCap(tp, 2);
+        GdipDrawLine(g, tp, cx - s*0.15f, y + s*0.36f, cx, y + s*0.90f);
+        GdipDrawLine(g, tp, cx + s*0.15f, y + s*0.36f, cx, y + s*0.90f);
+        GdipDeletePen(tp);
+        GpBrush *bg = NULL;
+        GdipCreateSolidFill(g_dark ? ARGBC(255,34,36,42) : ARGBC(255,246,247,250), &bg);
+        GdipFillEllipse(g, bg, cx - s*0.10f, y + s*0.20f, s*0.20f, s*0.20f);
+        GdipDeleteBrush(bg);
+        break;
+    }
+    case 4:   /* 音量：实心喇叭 + 声波 */
+        GdipDrawLine(g,p,x+s*0.22f,y+s*0.38f,x+s*0.36f,y+s*0.38f);
+        GdipDrawLine(g,p,x+s*0.36f,y+s*0.38f,x+s*0.52f,y+s*0.24f);
+        GdipDrawLine(g,p,x+s*0.52f,y+s*0.24f,x+s*0.52f,y+s*0.76f);
+        GdipDrawLine(g,p,x+s*0.52f,y+s*0.76f,x+s*0.36f,y+s*0.62f);
+        GdipDrawLine(g,p,x+s*0.36f,y+s*0.62f,x+s*0.22f,y+s*0.62f);
+        GdipDrawArc(g,p,x+s*0.56f,y+s*0.30f,s*0.26f,s*0.40f,-60,120);
+        GdipDrawArc(g,p,x+s*0.56f,y+s*0.20f,s*0.40f,s*0.60f,-55,110);
+        break;
+    case 10:  /* 静音：喇叭 + 叉 */
+        GdipDrawLine(g,p,x+s*0.14f,y+s*0.38f,x+s*0.28f,y+s*0.38f);
+        GdipDrawLine(g,p,x+s*0.28f,y+s*0.38f,x+s*0.44f,y+s*0.24f);
+        GdipDrawLine(g,p,x+s*0.44f,y+s*0.24f,x+s*0.44f,y+s*0.76f);
+        GdipDrawLine(g,p,x+s*0.44f,y+s*0.76f,x+s*0.28f,y+s*0.62f);
+        GdipDrawLine(g,p,x+s*0.28f,y+s*0.62f,x+s*0.14f,y+s*0.62f);
+        GdipDrawLine(g,p,x+s*0.58f,y+s*0.38f,x+s*0.82f,y+s*0.62f);
+        GdipDrawLine(g,p,x+s*0.82f,y+s*0.38f,x+s*0.58f,y+s*0.62f);
+        break;
+    case 5:   /* 齿轮（实心） */
+    case 19:  /* 齿轮（空心） */
+    case 20: { /* 齿轮（设置，实心+孔） */
+        int i; float a;
+        for (i = 0; i < 8; i++) {
+            a = (float)i * 3.14159265f / 4.f;
+            GdipDrawLine(g, p, cx + cosf(a)*s*0.28f, cy + sinf(a)*s*0.28f,
+                            cx + cosf(a)*s*0.45f, cy + sinf(a)*s*0.45f);
+        }
+        if (kind == 19) { GdipDrawEllipse(g,p,cx-s*0.29f,cy-s*0.29f,s*0.58f,s*0.58f); }
+        else {
+            GpBrush *br=NULL; GdipCreateSolidFill(c,&br);
+            GdipFillEllipse(g,br,cx-s*0.30f,cy-s*0.30f,s*0.60f,s*0.60f); GdipDeleteBrush(br);
+            GpBrush *bg=NULL; GdipCreateSolidFill(g_dark?ARGBC(255,34,36,42):ARGBC(255,246,247,250),&bg);
+            GdipFillEllipse(g,bg,cx-s*0.11f,cy-s*0.11f,s*0.22f,s*0.22f); GdipDeleteBrush(bg);
         }
         break;
-    case 6:   /* leaf = energy saver */
-        GdipDrawArc(g, p, x + s * 0.16f, y + s * 0.14f, s * 0.68f, s * 0.68f, 120, 200);
-        GdipDrawLine(g, p, x + s * 0.22f, y + s * 0.78f, x + s * 0.76f, y + s * 0.24f);
+    }
+    case 6:   /* 节能：叶子 */
+        GdipDrawArc(g,p,x+s*0.16f,y+s*0.12f,s*0.68f,s*0.64f,120,220);
+        GdipDrawLine(g,p,x+s*0.22f,y+s*0.78f,x+s*0.74f,y+s*0.24f);
         break;
-    case 7:   /* hotspot: dot + arcs */
-        FillRR(g, c, x + s * 0.44f, y + s * 0.56f, s * 0.12f, s * 0.12f, s * 0.06f);
-        GdipDrawArc(g, p, x + s * 0.28f, y + s * 0.36f, s * 0.44f, s * 0.44f, 200, 140);
-        GdipDrawArc(g, p, x + s * 0.14f, y + s * 0.20f, s * 0.72f, s * 0.72f, 200, 140);
+    case 7:   /* 热点：信号塔 */
+        FillRR(g,c,cx-s*0.06f,y+s*0.16f,s*0.12f,s*0.12f,s*0.06f);
+        GdipDrawLine(g,p,cx,y+s*0.26f,cx,y+s*0.86f);
+        GdipDrawLine(g,p,x+s*0.40f,y+s*0.86f,x+s*0.60f,y+s*0.86f);
+        GdipDrawArc(g,p,x+s*0.32f,y+s*0.14f,s*0.36f,s*0.34f,200,140);
+        GdipDrawArc(g,p,x+s*0.18f,y+s*0.02f,s*0.64f,s*0.52f,200,140);
         break;
-    case 9:   /* sun = brightness */
-        FillRR(g, c, x + s * 0.42f, y + s * 0.42f, s * 0.16f, s * 0.16f, s * 0.08f);
-        for (int i = 0; i < 8; i++) {
-            float a = (float)i * 3.14159f / 4.f;
-            GdipDrawLine(g, p, x + s * 0.50f + cosf(a) * s * 0.26f, y + s * 0.50f + sinf(a) * s * 0.26f,
-                         x + s * 0.50f + cosf(a) * s * 0.40f, y + s * 0.50f + sinf(a) * s * 0.40f);
-        }
+    case 9:   /* 亮度：太阳 */
+        FillRR(g,c,cx-s*0.13f,cy-s*0.13f,s*0.26f,s*0.26f,s*0.13f);
+        for (int i=0;i<8;i++){ float a=(float)i*3.14159265f/4.f;
+            GdipDrawLine(g,p,cx+cosf(a)*s*0.24f,cy+sinf(a)*s*0.24f,cx+cosf(a)*s*0.40f,cy+sinf(a)*s*0.40f); }
         break;
-    default:  /* ethernet: plug */
-        FillRR(g, c, x + s * 0.24f, y + s * 0.30f, s * 0.52f, s * 0.34f, s * 0.06f);
-        GdipDrawLine(g, p, x + s * 0.36f, y + s * 0.64f, x + s * 0.36f, y + s * 0.80f);
-        GdipDrawLine(g, p, x + s * 0.50f, y + s * 0.64f, x + s * 0.50f, y + s * 0.80f);
-        GdipDrawLine(g, p, x + s * 0.64f, y + s * 0.64f, x + s * 0.64f, y + s * 0.80f);
+    case 11:  /* 飞行模式：竖着的飞机 */
+        GdipDrawLine(g,p,cx,y+s*0.06f,cx,y+s*0.94f);
+        GdipDrawLine(g,p,x+s*0.18f,y+s*0.30f,cx,y+s*0.46f);
+        GdipDrawLine(g,p,cx,y+s*0.46f,x+s*0.82f,y+s*0.30f);
+        GdipDrawLine(g,p,x+s*0.26f,y+s*0.72f,cx,y+s*0.58f);
+        GdipDrawLine(g,p,cx,y+s*0.58f,x+s*0.74f,y+s*0.72f);
+        break;
+    case 12:  /* 截图：剪刀 */
+        GdipDrawEllipse(g,p,x+s*0.08f,y+s*0.10f,s*0.28f,s*0.28f);
+        GdipDrawEllipse(g,p,x+s*0.08f,y+s*0.62f,s*0.28f,s*0.28f);
+        GdipDrawLine(g,p,x+s*0.32f,y+s*0.30f,x+s*0.90f,y+s*0.78f);
+        GdipDrawLine(g,p,x+s*0.32f,y+s*0.70f,x+s*0.90f,y+s*0.22f);
+        break;
+    case 13: { /* 语音输入：对话气泡 + 声纹 */
+        StrokeRR(g,c,s*0.10f,x+s*0.08f,y+s*0.14f,s*0.84f,s*0.54f,s*0.12f);
+        GdipDrawLine(g,p,x+s*0.26f,y+s*0.68f,x+s*0.24f,y+s*0.86f);
+        GdipDrawLine(g,p,x+s*0.24f,y+s*0.86f,x+s*0.42f,y+s*0.68f);
+        float bx[5] = { 0.30f, 0.40f, 0.50f, 0.60f, 0.70f };
+        float bh[5] = { 0.10f, 0.18f, 0.26f, 0.16f, 0.09f };
+        for (int i = 0; i < 5; i++)
+            GdipDrawLine(g,p,x+s*bx[i],y+s*(0.41f-bh[i]),x+s*bx[i],y+s*(0.41f+bh[i]));
+        break;
+    }
+    case 113:  /* 旧麦克风 */
+        StrokeRR(g,c,s*0.12f,x+s*0.36f,y+s*0.08f,s*0.28f,s*0.40f,s*0.14f);
+        GdipDrawArc(g,p,x+s*0.26f,y+s*0.36f,s*0.48f,s*0.34f,0,180);
+        GdipDrawLine(g,p,cx,y+s*0.70f,cx,y+s*0.90f);
+        GdipDrawLine(g,p,x+s*0.32f,y+s*0.90f,x+s*0.68f,y+s*0.90f);
+        break;
+    case 14:  /* 多屏幕 */
+        StrokeRR(g,c,s*0.09f,x+s*0.04f,y+s*0.14f,s*0.62f,s*0.46f,s*0.06f);
+        StrokeRR(g,c,s*0.09f,x+s*0.36f,y+s*0.40f,s*0.58f,s*0.44f,s*0.06f);
+        break;
+    case 15:  /* 触控板 */
+        StrokeRR(g,c,s*0.10f,x+s*0.12f,y+s*0.10f,s*0.76f,s*0.80f,s*0.12f);
+        GdipDrawLine(g,p,x+s*0.12f,y+s*0.64f,x+s*0.88f,y+s*0.64f);
+        break;
+    case 16:  /* 免打扰：铃 + 斜线 */
+        GdipDrawArc(g,p,x+s*0.22f,y+s*0.12f,s*0.56f,s*0.60f,180,180);
+        GdipDrawLine(g,p,x+s*0.22f,y+s*0.42f,x+s*0.22f,y+s*0.68f);
+        GdipDrawLine(g,p,x+s*0.78f,y+s*0.42f,x+s*0.78f,y+s*0.68f);
+        GdipDrawLine(g,p,x+s*0.22f,y+s*0.68f,x+s*0.78f,y+s*0.68f);
+        GdipDrawLine(g,p,x+s*0.18f,y+s*0.86f,x+s*0.82f,y+s*0.16f);
+        break;
+    case 17:  /* 录屏：同心圆 */
+        StrokeRR(g,c,s*0.10f,x+s*0.06f,y+s*0.06f,s*0.88f,s*0.88f,s*0.44f);
+        StrokeRR(g,c,s*0.10f,x+s*0.22f,y+s*0.22f,s*0.56f,s*0.56f,s*0.28f);
+        FillRR(g,c,x+s*0.39f,y+s*0.39f,s*0.22f,s*0.22f,s*0.11f);
+        break;
+    case 18:  /* 录音：麦克风实心 */
+        FillRR(g,c,x+s*0.40f,y+s*0.08f,s*0.20f,s*0.42f,s*0.10f);
+        GdipDrawArc(g,p,x+s*0.28f,y+s*0.30f,s*0.44f,s*0.36f,0,180);
+        GdipDrawLine(g,p,cx,y+s*0.66f,cx,y+s*0.88f);
+        GdipDrawLine(g,p,x+s*0.34f,y+s*0.88f,x+s*0.66f,y+s*0.88f);
+        break;
+    default:  /* 以太网 */
+        FillRR(g,c,x+s*0.22f,y+s*0.28f,s*0.56f,s*0.32f,s*0.06f);
+        GdipDrawLine(g,p,x+s*0.34f,y+s*0.60f,x+s*0.34f,y+s*0.80f);
+        GdipDrawLine(g,p,cx,y+s*0.60f,cx,y+s*0.80f);
+        GdipDrawLine(g,p,x+s*0.66f,y+s*0.60f,x+s*0.66f,y+s*0.80f);
         break;
     }
     GdipDeletePen(p);
@@ -8046,8 +9576,8 @@ static void CcGlyph(GpGraphics *g, int kind, float x, float y, float s, ARGB c) 
 
 static void CcSlider(GpGraphics *g, RECT *r, int val, int kind, ARGB tc, ARGB sub) {
     float x = (float)r->left, y = (float)r->top, w = (float)(r->right - r->left), h = (float)(r->bottom - r->top);
-    CcGlyph(g, kind, x, y + (h - Sc(22)) / 2, Sc(22), sub);
-    float tx = x + Sc(30), tw = w - Sc(30), ty = y + h / 2 - Sc(3);
+    if (kind >= 0) CcGlyph(g, kind, x, y + (h - Sc(22)) / 2, Sc(22), sub);
+    float tx = x + (kind >= 0 ? Sc(30) : 0), tw = w - (kind >= 0 ? Sc(30) : 0), ty = y + h / 2 - Sc(3);
     FillRR(g, g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(40, 0, 0, 0), tx, ty, tw, Sc(6), Sc(3));
     float fw = tw * (val < 0 ? 0 : val) / 100.f;
     if (fw > 2) FillRR(g, CcAccent(), tx, ty, fw, Sc(6), Sc(3));
@@ -8096,112 +9626,366 @@ static void OpenCplApplet(const WCHAR *cpl, const WCHAR *page) {
     ShellExecuteW(NULL, L"open", cpl, NULL, NULL, SW_SHOWNORMAL);
 }
 
+static BOOL CcWifiRadioState(void) {
+    HANDLE h = NULL; DWORD ver = 0; PWLAN_INTERFACE_INFO_LIST list = NULL; BOOL enabled = FALSE;
+    if (WlanOpenHandle(2, NULL, &ver, &h) != ERROR_SUCCESS) return FALSE;
+    if (WlanEnumInterfaces(h, NULL, &list) == ERROR_SUCCESS && list) {
+        for (DWORD i=0; i<list->dwNumberOfItems; ++i) {
+            WLAN_RADIO_STATE *st = NULL; DWORD sz=0; PVOID data=NULL;
+            if (WlanQueryInterface(h, &list->InterfaceInfo[i].InterfaceGuid, wlan_intf_opcode_radio_state, NULL, &sz, &data, NULL)==ERROR_SUCCESS && data && sz>=sizeof(WLAN_RADIO_STATE)) {
+                st=(WLAN_RADIO_STATE *)data;
+                if (st->dwNumberOfPhys && st->PhyRadioState[0].dot11SoftwareRadioState==dot11_radio_state_on) enabled=TRUE;
+            }
+            if (data) WlanFreeMemory(data);
+        }
+        WlanFreeMemory(list);
+    }
+    WlanCloseHandle(h, NULL); return enabled;
+}
+static BOOL CcWifiToggle(void) {
+    HANDLE h=NULL; DWORD ver=0; PWLAN_INTERFACE_INFO_LIST list=NULL; BOOL anyOn=FALSE, found=FALSE, ok=TRUE;
+    if (WlanOpenHandle(2,NULL,&ver,&h)!=ERROR_SUCCESS) return FALSE;
+    if (WlanEnumInterfaces(h,NULL,&list)!=ERROR_SUCCESS || !list) { WlanCloseHandle(h, NULL); return FALSE; }
+    for (DWORD i=0;i<list->dwNumberOfItems;++i) {
+        DWORD sz=0; PVOID data=NULL;
+        if (WlanQueryInterface(h,&list->InterfaceInfo[i].InterfaceGuid,wlan_intf_opcode_radio_state,NULL,&sz,&data,NULL)==ERROR_SUCCESS && data && sz>=sizeof(WLAN_RADIO_STATE)) {
+            WLAN_RADIO_STATE *st=(WLAN_RADIO_STATE *)data;
+            if (st->dwNumberOfPhys) { found=TRUE; if (st->PhyRadioState[0].dot11SoftwareRadioState==dot11_radio_state_on) anyOn=TRUE; }
+            WlanFreeMemory(data);
+        } else if (data) WlanFreeMemory(data);
+    }
+    for (DWORD i=0;i<list->dwNumberOfItems;++i) {
+        DWORD sz=0; PVOID data=NULL;
+        if (WlanQueryInterface(h,&list->InterfaceInfo[i].InterfaceGuid,wlan_intf_opcode_radio_state,NULL,&sz,&data,NULL)==ERROR_SUCCESS && data && sz>=sizeof(WLAN_RADIO_STATE)) {
+            WLAN_RADIO_STATE *st=(WLAN_RADIO_STATE *)data;
+            for (DWORD j=0;j<st->dwNumberOfPhys;++j) st->PhyRadioState[j].dot11SoftwareRadioState=anyOn?dot11_radio_state_off:dot11_radio_state_on;
+            if (st->dwNumberOfPhys && WlanSetInterface(h,&list->InterfaceInfo[i].InterfaceGuid,wlan_intf_opcode_radio_state,sz,st,NULL)!=ERROR_SUCCESS) ok=FALSE;
+            WlanFreeMemory(data);
+        }
+    }
+    WlanFreeMemory(list); WlanCloseHandle(h, NULL); return found && ok;
+}
+
+static BOOL CcLocOn(void) {
+    const WCHAR *path = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
+    HKEY k; BOOL on = TRUE; BOOL got = FALSE;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        WCHAR v[32] = L""; DWORD n = sizeof v, type = 0;
+        if (RegQueryValueExW(k, L"Value", NULL, &type, (BYTE *)v, &n) == ERROR_SUCCESS && v[0]) {
+            got = TRUE; on = (type == REG_DWORD) ? (*(DWORD *)v != 0) : (lstrcmpiW(v, L"Allow") == 0);
+        }
+        RegCloseKey(k);
+    }
+    if (!got && RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        WCHAR v[32] = L""; DWORD n = sizeof v, type = 0;
+        if (RegQueryValueExW(k, L"Value", NULL, &type, (BYTE *)v, &n) == ERROR_SUCCESS && v[0])
+            on = (type == REG_DWORD) ? (*(DWORD *)v != 0) : (lstrcmpiW(v, L"Allow") == 0);
+        RegCloseKey(k);
+    }
+    return on;
+}
+static BOOL CcAirplaneOn(void) {
+    HKEY k; DWORD v = 0, n = sizeof v, type = 0; BOOL on = FALSE;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\RadioManagement", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        on = (RegQueryValueExW(k, L"SystemRadioState", NULL, &type, (BYTE *)&v, &n) == ERROR_SUCCESS && v == 1);
+        RegCloseKey(k);
+    }
+    return on;
+}
+static BOOL CcHotspotOn(void) {
+    HMODULE h = LoadLibraryW(L"wlanapi.dll");
+    if (!h) return FALSE;
+    typedef DWORD (WINAPI *PFN_OPEN)(DWORD, PVOID, PDWORD, PHANDLE);
+    typedef DWORD (WINAPI *PFN_QUERY)(HANDLE, PVOID *);
+    typedef VOID (WINAPI *PFN_FREE)(PVOID);
+    typedef DWORD (WINAPI *PFN_CLOSE)(HANDLE, PVOID);
+    PFN_OPEN op = (PFN_OPEN)GetProcAddress(h, "WlanOpenHandle");
+    PFN_QUERY q = (PFN_QUERY)GetProcAddress(h, "WlanHostedNetworkQueryStatus");
+    PFN_FREE fr = (PFN_FREE)GetProcAddress(h, "WlanFreeMemory");
+    PFN_CLOSE cl = (PFN_CLOSE)GetProcAddress(h, "WlanCloseHandle");
+    BOOL on = FALSE;
+    if (op && q && fr && cl) {
+        HANDLE hc = NULL; DWORD neg = 0;
+        if (op(2, NULL, &neg, &hc) == ERROR_SUCCESS && hc) {
+            PVOID st = NULL;
+            if (q(hc, &st) == ERROR_SUCCESS && st) {
+                if (*(DWORD *)st == 2) on = TRUE;   /* wlanHostedNetworkStateActive */
+                fr(st);
+            }
+            cl(hc, NULL);
+        }
+    }
+    FreeLibrary(h);
+    return on;
+}
 static void CcDraw(PopCtx *c, GpGraphics *g) {
     CcU *u = (CcU *)c->u;
-    static const WCHAR *nm[9] = { L"无线网络", L"蓝牙", L"深色模式", L"定位", L"静音", L"设置", L"节能模式", L"移动热点", L"有线网络" };
+    static const WCHAR *topName[4] = { L"Wi-Fi", L"蓝牙", L"深色模式", L"定位" };
+    static const WCHAR *circleName[8] = { L"静音", L"免打扰", L"热点", L"触控板", L"截图", L"语音输入", L"飞行模式", L"多屏幕" };
+    static const int topGlyph[4] = { 0, 1, 2, 3 };
+    static const int circleGlyph[8] = { 10, 16, 7, 15, 12, 13, 11, 14 };
     ARGB tc = g_dark ? ARGBC(255, 242, 242, 246) : ARGBC(255, 28, 28, 34);
-    ARGB sub = g_dark ? ARGBC(150, 200, 202, 214) : ARGBC(150, 90, 94, 108);
-    float W = (float)c->W - 2 * PM, x0 = (float)PM + Sc(12);
-    float tw = (W - Sc(24) - 3 * Sc(8)) / 4.f, th = Sc(66);   /* 4 columns × 2 rows */
+    ARGB sub = g_dark ? ARGBC(175, 200, 202, 214) : ARGBC(155, 90, 94, 108);
+    float W = (float)c->W - 2 * PM;
+    float x0 = (float)PM + Sc(12);
+    float innerW = W - Sc(24);
+    float gap = Sc(10), topH = Sc(66), topW = (innerW - gap) / 2.f;
+    float y = (float)PM + Sc(40);
     DrawCentered(g, L"控制中心", g_fontBold, (float)PM, (float)PM + Sc(6), W, Sc(28), tc);
-    float y0 = (float)PM + Sc(40);
-    int rows = (u->n + 3) / 4;
-    if (rows < 1) rows = 1;
-    for (int k = 0; k < u->n; k++) {
-        int id = u->id[k];
-        int col = k % 4, row = k / 4;
-        float x = x0 + col * (tw + Sc(8)), y = y0 + row * (th + Sc(10));
-        u->tile[k].left = (int)x; u->tile[k].top = (int)y; u->tile[k].right = (int)(x + tw); u->tile[k].bottom = (int)(y + th);
-        BOOL on = (id == 2 && g_dark) || (id == 4 && u->mute) || (id == 6 && u->energy);
-        ARGB bg = on ? CcAccent() : (g_dark ? ARGBC(58, 255, 255, 255) : ARGBC(22, 0, 0, 0));
-        if (u->hover == k) bg = on ? CcAccent() : (g_dark ? ARGBC(88, 255, 255, 255) : ARGBC(38, 0, 0, 0));
-        FillRR(g, bg, x, y, tw, th, Sc(14));
-        int gid = (id == 0 && u->wired) ? 8 : id;
-        if (id == 4 && u->mute) gid = 10;   /* speaker + x when muted */
-        CcGlyph(g, id == 2 ? (on ? 2 : 9) : gid, x + (tw - Sc(22)) / 2, y + Sc(8), Sc(22), on ? ARGBC(255, 255, 255, 255) : tc);   /* dark mode: moon when on, sun when off */
-        DrawCentered(g, (id == 0 && u->wired) ? L"有线网络" : nm[id], g_font, x, y + Sc(34), tw, Sc(20), on ? ARGBC(240, 255, 255, 255) : (g_dark ? ARGBC(235, 230, 233, 244) : ARGBC(235, 60, 64, 78)));
+
+    /* Four equal-height primary controls: Wi-Fi / Bluetooth / Dark mode / Location. */
+    for (int i = 0; i < 4; ++i) {
+        int col = i & 1, row = i >> 1;
+        float x = x0 + col * (topW + gap), yy = y + row * (topH + Sc(9));
+        RECT *r = &u->top[i];
+        r->left = (int)x; r->top = (int)yy; r->right = (int)(x + topW); r->bottom = (int)(yy + topH);
+        int id = u->topOrder[i];
+        BOOL on = (id == 2 && g_dark) || (id == 0 && CcWifiRadioState()) || (id == 1 && CcBtOn()) || (id == 3 && CcLocOn());
+        ARGB bg = on ? CcAccentOn() : (g_dark ? ARGBC(58,255,255,255) : ARGBC(24,0,0,0));
+        if (u->hover == 100 + i) bg = on ? CcAccentOn() : (g_dark ? ARGBC(88,255,255,255) : ARGBC(42,0,0,0));
+        FillRR(g, bg, x, yy, topW, topH, Sc(18));
+        CcGlyph(g, (id == 2 && !g_dark) ? 9 : topGlyph[id], x + Sc(13), yy + Sc(17), Sc(29), on ? ARGBC(255,255,255,255) : tc);
+        DrawTextBox(g, topName[id], g_fontBold, x + Sc(51), yy + Sc(10), topW - Sc(i < 2 ? 96 : 60), Sc(23), on ? ARGBC(255,255,255,255) : tc, TRUE);
+        if (id < 2) {
+            /* The right-side chevron is a separate network/device-list affordance. */
+            float ax = x + topW - Sc(17), ay = yy + topH / 2;
+            GpPen *p = NULL; GdipCreatePen1(on ? ARGBC(255,255,255,255) : tc, Sc(1.8f), 2, &p);
+            if (p) { GdipDrawLine(g,p,ax-Sc(3),ay-Sc(5),ax+Sc(2),ay); GdipDrawLine(g,p,ax+Sc(2),ay,ax-Sc(3),ay+Sc(5)); GdipDeletePen(p); }
+        }
+        if (id == 0) DrawTextBox(g, CcWifiRadioState() ? L"已开启 · 点击管理" : L"已关闭 · 点击开启", g_font, x + Sc(51), yy + Sc(34), topW - Sc(60), Sc(18), on ? ARGBC(225,255,255,255) : sub, TRUE);
+        else if (id == 1) DrawTextBox(g, CcBtOn() ? L"已开启 · 点击管理" : L"已关闭 · 点击开启", g_font, x + Sc(51), yy + Sc(34), topW - Sc(70), Sc(18), on ? ARGBC(225,255,255,255) : sub, TRUE);
+        else if (id == 2) DrawTextBox(g, g_dark ? L"已开启" : L"已关闭", g_font, x + Sc(51), yy + Sc(34), topW - Sc(60), Sc(18), on ? ARGBC(225,255,255,255) : sub, TRUE);
+        else DrawTextBox(g, L"系统定位服务", g_font, x + Sc(51), yy + Sc(34), topW - Sc(60), Sc(18), sub, TRUE);
     }
-    /* the volume slider follows the real number of tile rows (2 rows only when no tile is disabled) */
-    float sy = y0 + rows * (th + Sc(10)) + Sc(2);
-    u->vs.left = (int)x0; u->vs.top = (int)sy; u->vs.right = (int)(x0 + W - Sc(24)); u->vs.bottom = (int)(sy + Sc(28));
-    CcSlider(g, &u->vs, u->vol, u->mute ? 10 : 4, tc, sub);
-    float by = (float)u->vs.bottom + Sc(4);
-    SYSTEM_POWER_STATUS ps;
-    WCHAR bat[80] = L"电池 --";
-    if (GetSystemPowerStatus(&ps) && ps.BatteryLifePercent != 255) wsprintfW(bat, L"电量 %d%%%s", ps.BatteryLifePercent, ps.ACLineStatus == 1 ? L" · 已接通电源" : L"");
-    DrawTextBox(g, bat, g_font, x0, by, W - Sc(24), Sc(24), sub, TRUE);
+
+    /* Separate volume and brightness cards; each slider has its own hit target. */
+    float sy = y + 2 * (topH + Sc(9)) + Sc(2), cardH = Sc(55);
+    u->vs.left = (int)x0; u->vs.top = (int)sy; u->vs.right = (int)(x0 + innerW); u->vs.bottom = (int)(sy + cardH);
+    FillRR(g, g_dark ? ARGBC(48,255,255,255) : ARGBC(20,0,0,0), x0, sy, innerW, cardH, Sc(15));
+    CcGlyph(g, u->mute ? 10 : 4, x0 + Sc(12), sy + Sc(16), Sc(22), tc);
+    DrawTextBox(g, L"音量", g_fontBold, x0 + Sc(42), sy + Sc(5), Sc(48), Sc(18), tc, TRUE);
+    WCHAR pct[16]; wsprintfW(pct, L"%d%%", u->vol < 0 ? 0 : u->vol);
+    DrawTextBox(g, pct, g_font, x0 + innerW - Sc(48), sy + Sc(5), Sc(36), Sc(18), sub, TRUE);
+    RECT sr = { (int)(x0 + Sc(42)), (int)(sy + Sc(27)), (int)(x0 + innerW - Sc(14)), (int)(sy + Sc(49)) };
+    CcSlider(g, &sr, u->vol, -1, tc, sub);
+
+    float by = sy + cardH + Sc(8);
+    u->bs.left = (int)x0; u->bs.top = (int)by; u->bs.right = (int)(x0 + innerW); u->bs.bottom = (int)(by + cardH);
+    FillRR(g, g_dark ? ARGBC(48,255,255,255) : ARGBC(20,0,0,0), x0, by, innerW, cardH, Sc(15));
+    CcGlyph(g, 9, x0 + Sc(12), by + Sc(16), Sc(22), tc);
+    DrawTextBox(g, L"亮度", g_fontBold, x0 + Sc(42), by + Sc(5), Sc(48), Sc(18), tc, TRUE);
+    wsprintfW(pct, L"%s", u->bri < 0 ? L"不支持" : L"可调节");
+    DrawTextBox(g, pct, g_font, x0 + innerW - Sc(58), by + Sc(5), Sc(48), Sc(18), sub, TRUE);
+    RECT br = { (int)(x0 + Sc(42)), (int)(by + Sc(27)), (int)(x0 + innerW - Sc(14)), (int)(by + Sc(49)) };
+    CcSlider(g, &br, u->bri, -1, tc, sub);
+
+    /* Eight circular shortcuts in two rows of four. */
+    float gridY = by + cardH + Sc(12), cellW = (innerW - 3 * gap) / 4.f;
+    float dia = Sc(48);
+    for (int i = 0; i < 8; ++i) {
+        int col = i & 3, row = i >> 2;
+        float cx = x0 + col * (cellW + gap) + cellW / 2.f;
+        float cy = gridY + row * Sc(83) + dia / 2.f;
+        RECT *r = &u->circle[i];
+        r->left = (int)(cx - dia/2); r->top = (int)(cy - dia/2); r->right = (int)(cx + dia/2); r->bottom = (int)(cy + dia/2);
+        int id = u->id[i];
+        BOOL on = (id == 0 && u->mute) || (id == 2 && CcHotspotOn()) || (id == 6 && CcAirplaneOn());
+        ARGB bg = on ? CcAccentOn() : (g_dark ? ARGBC(62,255,255,255) : ARGBC(28,0,0,0));
+        if (u->hover == 200 + i) bg = on ? CcAccentOn() : (g_dark ? ARGBC(96,255,255,255) : ARGBC(48,0,0,0));
+        FillRR(g, bg, r->left, r->top, dia, dia, dia/2);
+        CcGlyph(g, circleGlyph[id], cx - Sc(13), cy - Sc(13), Sc(26), on ? ARGBC(255,255,255,255) : tc);
+        DrawCentered(g, circleName[id], g_font, x0 + col * (cellW + gap), cy + dia/2 + Sc(3), cellW, Sc(20), tc);
+    }
+
+    /* 第三排：录屏 / 录音 / 软件设置 / 系统设置（固定，不参与拖拽排序） */
+    static const WCHAR *recName[4] = { L"录屏", L"录音", L"软件设置", L"系统设置" };
+    static const int recGlyph[4] = { 17, 18, 19, 20 };
+    float ry = gridY + 2 * Sc(83);
+    for (int i = 0; i < 4; ++i) {
+        float cx = x0 + i * (cellW + gap) + cellW / 2.f;
+        float cy = ry + dia / 2.f;
+        RECT *r = &u->rec[i];
+        r->left = (int)(cx - dia/2); r->top = (int)(cy - dia/2); r->right = (int)(cx + dia/2); r->bottom = (int)(cy + dia/2);
+        ARGB bg = (u->hover == 300 + i) ? (g_dark ? ARGBC(96,255,255,255) : ARGBC(48,0,0,0))
+                                        : (g_dark ? ARGBC(62,255,255,255) : ARGBC(28,0,0,0));
+        FillRR(g, bg, r->left, r->top, dia, dia, dia/2);
+        CcGlyph(g, recGlyph[i], cx - Sc(13), cy - Sc(13), Sc(26), tc);
+        DrawCentered(g, recName[i], g_font, x0 + i * (cellW + gap), cy + dia/2 + Sc(3), cellW, Sc(20), tc);
+    }
+}
+
+static int CcBriGet(void) {
+    typedef DWORD (WINAPI *PFN_PowerGetActiveScheme)(HKEY, GUID **);
+    typedef DWORD (WINAPI *PFN_PowerReadValueIndex)(HKEY, const GUID *, const GUID *, const GUID *, LPDWORD);
+    HMODULE hp = LoadLibraryW(L"powrprof.dll"); if (!hp) return -1;
+    PFN_PowerGetActiveScheme getScheme = (PFN_PowerGetActiveScheme)GetProcAddress(hp, "PowerGetActiveScheme");
+    PFN_PowerReadValueIndex readValue = (PFN_PowerReadValueIndex)GetProcAddress(hp, "PowerReadACValueIndex");
+    GUID *scheme = NULL; DWORD value = 0; int result = -1;
+    GUID subgroup = {0x7516b95f,0xf776,0x4464,{0x8c,0x53,0x06,0x16,0x7f,0x40,0xcc,0x99}};
+    GUID setting = {0xaded5e82,0xb909,0x4619,{0x99,0x49,0xf5,0xd7,0x1d,0xac,0x0b,0xcb}};
+    if (getScheme && readValue && getScheme(NULL,&scheme)==ERROR_SUCCESS && scheme) {
+        if (readValue(NULL,scheme,&subgroup,&setting,&value)==ERROR_SUCCESS && value<=100) result=(int)value;
+        LocalFree(scheme);
+    }
+    FreeLibrary(hp); return result;
+}
+static BOOL CcBriSet(int target) {
+    typedef DWORD (WINAPI *PFN_PowerGetActiveScheme)(HKEY, GUID **);
+    typedef DWORD (WINAPI *PFN_PowerWriteValueIndex)(HKEY, const GUID *, const GUID *, const GUID *, DWORD);
+    typedef DWORD (WINAPI *PFN_PowerSetActiveScheme)(HKEY, const GUID *);
+    HMODULE hp = LoadLibraryW(L"powrprof.dll"); if (!hp) return FALSE;
+    PFN_PowerGetActiveScheme getScheme = (PFN_PowerGetActiveScheme)GetProcAddress(hp, "PowerGetActiveScheme");
+    PFN_PowerWriteValueIndex writeAC = (PFN_PowerWriteValueIndex)GetProcAddress(hp, "PowerWriteACValueIndex");
+    PFN_PowerWriteValueIndex writeDC = (PFN_PowerWriteValueIndex)GetProcAddress(hp, "PowerWriteDCValueIndex");
+    PFN_PowerSetActiveScheme setScheme = (PFN_PowerSetActiveScheme)GetProcAddress(hp, "PowerSetActiveScheme");
+    GUID *scheme = NULL; BOOL ok = FALSE;
+    GUID subgroup = {0x7516b95f,0xf776,0x4464,{0x8c,0x53,0x06,0x16,0x7f,0x40,0xcc,0x99}};
+    GUID setting = {0xaded5e82,0xb909,0x4619,{0x99,0x49,0xf5,0xd7,0x1d,0xac,0x0b,0xcb}};
+    if (target<0) target=0; if (target>100) target=100;
+    if (getScheme && writeAC && setScheme && getScheme(NULL,&scheme)==ERROR_SUCCESS && scheme) {
+        DWORD a=writeAC(NULL,scheme,&subgroup,&setting,(DWORD)target);
+        DWORD d=writeDC ? writeDC(NULL,scheme,&subgroup,&setting,(DWORD)target) : ERROR_SUCCESS;
+        if (a==ERROR_SUCCESS && d==ERROR_SUCCESS && setScheme(NULL,scheme)==ERROR_SUCCESS) ok=TRUE;
+        LocalFree(scheme);
+    }
+    FreeLibrary(hp); return ok;
 }
 
 static void CcMove(PopCtx *c, int x, int y) {
     CcU *u = (CcU *)c->u;
-    int hv = -1;
-    for (int k = 0; k < u->n; k++) if (x >= u->tile[k].left && x <= u->tile[k].right && y >= u->tile[k].top && y <= u->tile[k].bottom) hv = k;
-    u->hover = hv;
+    u->hover = -1;
+    for (int i = 0; i < 4; ++i) if (x >= u->top[i].left && x <= u->top[i].right && y >= u->top[i].top && y <= u->top[i].bottom) u->hover = 100 + i;
+    for (int i = 0; i < 8; ++i) if (x >= u->circle[i].left && x <= u->circle[i].right && y >= u->circle[i].top && y <= u->circle[i].bottom) u->hover = 200 + i;
+    for (int i = 0; i < 4; ++i) if (x >= u->rec[i].left && x <= u->rec[i].right && y >= u->rec[i].top && y <= u->rec[i].bottom) u->hover = 300 + i;
     BOOL down = (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
-    if (!down) { u->drag = 0; u->dragIdx = -1; u->pressIdx = -1; return; }
-    POINT p = { x, y };
-    if (PtInRect(&u->vs, p) || (u->drag == 1 && y > u->vs.top - 8 && y < u->vs.bottom + 8)) {
-        u->drag = 1;
-        int v = (int)((x - u->vs.left - Sc(30)) * 100 / (u->vs.right - u->vs.left - Sc(30) - Sc(4)));
-        if (v < 0) v = 0;
-        if (v > 100) v = 100;
-        if (v != u->vol) { u->vol = v; CcVolumeSet(v); }   /* move the knob too, not just the volume */
+    if (!down) { u->activeSlider = 0; u->pressActive = 0; return; }
+    /* 长按拖动排序：顶部四格一组，下面圆形快捷键一组 */
+    if (!u->pressActive) {
+        for (int i = 0; i < 4; ++i) if (x >= u->top[i].left && x <= u->top[i].right && y >= u->top[i].top && y <= u->top[i].bottom) {
+            u->pressActive = 1; u->pressKind = 1; u->pressIdx = i; u->pressPX = x; u->pressPY = y;
+            u->pressTick = GetTickCount(); u->dragKind = 0; break;
+        }
+        if (!u->pressActive) for (int i = 0; i < 8; ++i) if (x >= u->circle[i].left && x <= u->circle[i].right && y >= u->circle[i].top && y <= u->circle[i].bottom) {
+            u->pressActive = 1; u->pressKind = 2; u->pressIdx = i; u->pressPX = x; u->pressPY = y;
+            u->pressTick = GetTickCount(); u->dragKind = 0; break;
+        }
+    }
+    if (u->pressActive && u->dragKind == 0 &&
+        GetTickCount() - u->pressTick > 320 &&
+        (abs(x - u->pressPX) + abs(y - u->pressPY)) > Sc(5)) {
+        u->dragKind = u->pressKind; u->dragSrc = u->pressIdx; u->dragDst = u->pressIdx;
+    }
+    if (u->dragKind) {
+        int hov = -1;
+        if (u->dragKind == 1) {
+            for (int i = 0; i < 4; ++i) if (x >= u->top[i].left && x <= u->top[i].right && y >= u->top[i].top && y <= u->top[i].bottom) hov = i;
+        } else {
+            for (int i = 0; i < 8; ++i) if (x >= u->circle[i].left && x <= u->circle[i].right && y >= u->circle[i].top && y <= u->circle[i].bottom) hov = i;
+        }
+        if (hov >= 0) u->dragDst = hov;
         return;
     }
-    /* drag a tile to reorder it */
-    if (u->pressIdx < 0 && hv >= 0) { u->pressIdx = hv; u->dragIdx = hv; u->moved = 0; }
-    else if (u->dragIdx >= 0 && hv >= 0 && hv != u->dragIdx) {
-        int t = u->id[u->dragIdx]; u->id[u->dragIdx] = u->id[hv]; u->id[hv] = t;
-        u->dragIdx = hv; u->moved = 1;
+    POINT pt = { x, y };
+    if (PtInRect(&u->vs, pt) || (u->activeSlider == 1)) {
+        u->activeSlider = 1;
+        int left = u->vs.left + Sc(42), right = u->vs.right - Sc(14);
+        int v = right > left ? (x-left) * 100 / (right-left) : 0;
+        if (v < 0) v = 0; if (v > 100) v = 100;
+        if (v != u->vol) { u->vol = v; CcVolumeSet(v); }
+    } else if (PtInRect(&u->bs, pt) || u->activeSlider == 2) {
+        u->activeSlider = 2;
+        int left = u->bs.left + Sc(42), right = u->bs.right - Sc(14);
+        int v = right > left ? (x-left) * 100 / (right-left) : 0;
+        if (v < 0) v = 0; if (v > 100) v = 100;
+        if (u->bri >= 0 && v != u->bri && CcBriSet(v)) { u->bri = v; g_ccBri = v; }
     }
 }
+
+static void CcSendHotkey(WORD vk, BOOL shift);
+
 static void CcUp(PopCtx *c, int x, int y) {
     CcU *u = (CcU *)c->u;
-    if (u->moved) { u->moved = 0; u->pressIdx = -1; u->dragIdx = -1; CcOrderSave(u->id); return; }   /* a tile was dragged: just save the new order */
-    u->pressIdx = -1; u->dragIdx = -1;
-    int k = -1;
-    for (int i = 0; i < u->n; i++) if (x >= u->tile[i].left && x <= u->tile[i].right && y >= u->tile[i].top && y <= u->tile[i].bottom) k = i;
-    if (k < 0) return;
-    switch (u->id[k]) {
-    case 0:   /* wired connections must open adapter settings, never Wi-Fi configuration */
-        if (u->wired) OpenCplApplet(L"ncpa.cpl", NULL);
-        else if (!OpenQuickSettings()) { if (!OpenSettingsPage(L"ms-settings:network-wifi")) OpenCplApplet(L"ncpa.cpl", NULL); }
-        c->done = 1;
-        break;
-    case 1:   /* Bluetooth */
-        if (!OpenQuickSettings()) { if (!OpenSettingsPage(L"ms-settings:bluetooth")) OpenCplApplet(L"bthprops.cpl", NULL); }
-        c->done = 1;
-        break;
-    case 7: OpenSettingsPage(L"ms-settings:network-mobilehotspot"); c->done = 1; break;   /* mobile hotspot */
-    case 2: {   /* dark mode */
-        DWORD v = SystemDark() ? 1 : 0;
-        HKEY key;
-        BOOL ok = FALSE;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
-            RegSetValueExW(key, L"AppsUseLightTheme", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
-            RegSetValueExW(key, L"SystemUsesLightTheme", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
-            RegCloseKey(key);
-            ok = TRUE;
+    if (u->activeSlider) {
+        if (u->activeSlider == 2 && u->bri < 0) { OpenSettingsPage(L"ms-settings:display"); c->done = 1; }
+        u->activeSlider = 0; return;
+    }
+    if (u->dragKind) {
+        int n = (u->dragKind == 1) ? 4 : 8;
+        int *ord = (u->dragKind == 1) ? u->topOrder : u->id;
+        int src = u->dragSrc, dst = u->dragDst;
+        if (src >= 0 && src < n && dst >= 0 && dst < n && src != dst) {
+            int v = ord[src];
+            if (src < dst) for (int i = src; i < dst; i++) ord[i] = ord[i + 1];
+            else for (int i = src; i > dst; i--) ord[i] = ord[i - 1];
+            ord[dst] = v;
+            if (u->dragKind == 1) CcTopSave(u->topOrder); else CcOrderSave(u->id);
         }
-        if (ok) {
-            UpdateTheme();
-            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 200, NULL);
-            Kick();
-        } else OpenSettingsPage(L"ms-settings:personalization-colors");   /* never leave a click without a result */
-        break;
+        u->dragKind = 0; u->pressActive = 0; u->hover = -1; return;
     }
-    case 3: if (!OpenSettingsPage(L"ms-settings:privacy-location")) OpenCplApplet(L"control.exe", L"/name Microsoft.LocationPrivacySettings"); c->done = 1; break;
-    case 4:   /* mute: use the real endpoint mute so the icon always matches the system */
-        u->mute = !u->mute;
-        CcMuteSet(u->mute);
-        break;
-    case 5: if (!OpenSettingsPage(L"ms-settings:")) OpenCplApplet(L"control.exe", L"/name Microsoft.ControlPanel"); c->done = 1; break;
-    case 6:   /* open the Windows quick-settings/control centre, the same panel as Win+A */
-        OpenQuickSettings();
-        c->done = 1;
-        break;
-    default: OpenSettingsPage(L"ms-settings:network-status"); c->done = 1; break;
+    u->pressActive = 0;
+    int k = -1;
+    for (int i = 0; i < 4; ++i) if (x >= u->top[i].left && x <= u->top[i].right && y >= u->top[i].top && y <= u->top[i].bottom) k = 100 + i;
+    if (k >= 100) {
+        int ti = k - 100;
+        int id = u->topOrder[ti];
+        BOOL rightArrow = (id < 2) && (x >= u->top[ti].right - Sc(40));
+        switch (id) {
+        case 0:
+            if (rightArrow) { OpenSettingsPage(L"ms-settings:network-wifi"); c->done = 1; }
+            else if (!CcWifiToggle()) { OpenSettingsPage(L"ms-settings:network-wifi"); c->done = 1; }
+            break;
+        case 1:
+            OpenSettingsPage(L"ms-settings:bluetooth"); c->done = 1;
+            break;
+        case 2: {
+            DWORD v = SystemDark() ? 1 : 0; HKEY key;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+                RegSetValueExW(key, L"AppsUseLightTheme", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+                RegSetValueExW(key, L"SystemUsesLightTheme", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+                RegCloseKey(key); UpdateTheme();
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 200, NULL); Kick();
+            } else OpenSettingsPage(L"ms-settings:personalization-colors");
+            break;
+        }
+        case 3: OpenSettingsPage(L"ms-settings:privacy-location"); c->done = 1; break;
+        }
+        return;
     }
+    for (int i = 0; i < 4; ++i) if (x >= u->rec[i].left && x <= u->rec[i].right && y >= u->rec[i].top && y <= u->rec[i].bottom) {
+        switch (i) {
+        case 0: ShellExecuteW(NULL, L"open", L"ms-gamebar:", NULL, NULL, SW_SHOWNORMAL); break;
+        case 1:
+            if ((INT_PTR)ShellExecuteW(NULL, L"open", L"shell:AppsFolder\\Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe!App", NULL, NULL, SW_SHOWNORMAL) <= 32)
+                MessageBoxW(NULL, L"没有找到系统录音机应用（Microsoft.WindowsSoundRecorder）。", L"录音", MB_OK | MB_ICONINFORMATION);
+            break;
+        case 2: ShowSettings(0); c->done = 1; break;
+        case 3: OpenSettingsPage(L"ms-settings:"); c->done = 1; break;
+        }
+        return;
+    }
+    for (int i = 0; i < 8; ++i) if (x >= u->circle[i].left && x <= u->circle[i].right && y >= u->circle[i].top && y <= u->circle[i].bottom) k = u->id[i];
+    if (k < 0) return;
+    switch (k) {
+    case 0: u->mute = !CcMuteGet(); CcMuteSet(u->mute); break;
+    case 1: OpenSettingsPage(L"ms-settings:notifications"); c->done = 1; break;
+    case 2: OpenSettingsPage(L"ms-settings:network-mobilehotspot"); c->done = 1; break;
+    case 3: OpenSettingsPage(L"ms-settings:devices-touchpad"); c->done = 1; break;
+    case 4: CcSendHotkey('S', TRUE); c->done = 1; break;
+    case 5: CcSendHotkey('H', FALSE); c->done = 1; break;
+    case 6: OpenSettingsPage(L"ms-settings:network-airplanemode"); c->done = 1; break;
+    case 7: OpenSettingsPage(L"ms-settings:display"); c->done = 1; break;
+    }
+}
+
+static void CcSendHotkey(WORD vk, BOOL shift) {
+    INPUT in[6]; UINT n = 0; ZeroMemory(in, sizeof in);
+    in[n].type = INPUT_KEYBOARD; in[n++].ki.wVk = VK_LWIN;
+    if (shift) { in[n].type = INPUT_KEYBOARD; in[n++].ki.wVk = VK_SHIFT; }
+    in[n].type = INPUT_KEYBOARD; in[n++].ki.wVk = vk;
+    in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = vk; in[n++].ki.dwFlags = KEYEVENTF_KEYUP;
+    if (shift) { in[n].type = INPUT_KEYBOARD; in[n++].ki.wVk = VK_SHIFT; in[n-1].ki.dwFlags = KEYEVENTF_KEYUP; }
+    in[n].type = INPUT_KEYBOARD; in[n++].ki.wVk = VK_LWIN; in[n-1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(n, in, sizeof(INPUT));
 }
 
 /* ---- timer / stopwatch / todo widget ---- */
@@ -8512,6 +10296,7 @@ static void ProfileSetCurrent(const WCHAR *name) {
 }
 
 static void ReloadAll(void) {
+    g_widgetOrderLoaded = FALSE;
     if (g_hwnd) WTSUnRegisterSessionNotification(g_hwnd);
     for (int i = 0; i < nItems; i++) FreeItem(&items[i]);
     nItems = 0;
@@ -8639,6 +10424,27 @@ static void CcOrderLoad(int out[8]) {
     for (int id = 0; id < 8 && n < 8; id++) if (!seen[id]) { seen[id] = 1; out[n++] = id; }   /* fill gaps */
 }
 
+static void CcTopLoad(int out[4]) {
+    for (int i = 0; i < 4; i++) out[i] = i;
+    WCHAR v[64] = L"";
+    GetPrivateProfileStringW(L"Cc", L"TopOrder", L"", v, 64, g_ini);
+    if (!v[0]) return;
+    int n = 0, seen[4] = { 0 };
+    WCHAR *p = v;
+    while (*p && n < 4) {
+        int id = (int)wcstol(p, &p, 10);
+        if (id >= 0 && id < 4 && !seen[id]) { seen[id] = 1; out[n++] = id; }
+        while (*p && *p != L',') p++;
+        if (*p == L',') p++;
+    }
+    for (int id = 0; id < 4 && n < 4; id++) if (!seen[id]) { seen[id] = 1; out[n++] = id; }
+}
+static void CcTopSave(const int in[4]) {
+    WCHAR v[32]; int o = 0, seen[4] = { 0 };
+    for (int i = 0; i < 4; i++) { int id = in[i]; if (id < 0 || id > 3 || seen[id]) continue; seen[id] = 1; o += wsprintfW(v + o, L"%s%d", o ? L"," : L"", id); }
+    for (int id = 0; id < 4; id++) if (!seen[id]) o += wsprintfW(v + o, L"%s%d", o ? L"," : L"", id);
+    WritePrivateProfileStringW(L"Cc", L"TopOrder", v, g_ini);
+}
 static void CcOrderSave(const int in[8]) {
     WCHAR v[64];
     int o = 0, seen[8] = { 0 };
@@ -8661,16 +10467,17 @@ static void ShowCtrlCenter(void) {
     u->hover = -1;
     u->wired = CcEthUp();
     CcOrderLoad(u->id);
+    CcTopLoad(u->topOrder);
     for (int k = 0; k < 8; k++) u->id[u->n++] = u->id[k];   /* all eight switches; drag a tile to reorder */
     u->vol = CcVolGet(); if (u->vol < 0) u->vol = g_ccVol;
     u->mute = CcMuteGet();
     u->energy = CcEnergyIsSaver();
-    u->bri = g_ccBri;
+    u->bri = CcBriGet(); if (u->bri < 0) u->bri = g_ccBri;
     c->u = u; c->draw = CcDraw; c->mv = CcMove; c->up = CcUp;
-    int rows = (u->n + 3) / 4;
-    if (rows < 1) rows = 1;
-    PopRun(&g_wScr[W_CC], Sc(360), PM * 2 + Sc(40) + rows * (Sc(66) + Sc(10)) + Sc(2) + Sc(28) + Sc(4) + Sc(26) + Sc(10), c);
+    /* Fixed compact layout: 2x2 primary tiles, two independent sliders, 2x4 round shortcuts. */
+    PopRun(&g_wScr[W_CC], Sc(360), PM * 2 + Sc(40) + 2 * (Sc(66) + Sc(9)) + Sc(2) + 2 * (Sc(55) + Sc(8)) + Sc(12) + 3 * Sc(83) + Sc(14), c);
     g_ccBri = u->bri;
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);   /* 关闭面板后归还工作集 */
     HeapFree(GetProcessHeap(), 0, c);
     HeapFree(GetProcessHeap(), 0, u);
 }
@@ -8691,6 +10498,22 @@ static void DoPowerAction(int k) {
     }
     ExitWindowsEx((k == 0 ? EWX_POWEROFF : EWX_REBOOT) | EWX_FORCEIFHUNG, SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_OPERATINGSYSTEM);
 }
+static void DrawPowerActionGlyph(GpGraphics *g, float x, float y, float s, int kind, ARGB color) {
+    GpPen *p = NULL; GdipCreatePen1(color, Sc(2), 2, &p); if (!p) return;
+    if (kind == 0) { /* shutdown: power symbol */
+        GdipDrawArc(g, p, x, y + s * .12f, s, s, -50, 280);
+        GdipDrawLine(g, p, x + s * .5f, y - s * .04f, x + s * .5f, y + s * .42f);
+    } else if (kind == 1) { /* restart: circular arrow */
+        GdipDrawArc(g, p, x + s * .08f, y + s * .08f, s * .82f, s * .82f, 35, 285);
+        GdipDrawLine(g, p, x + s * .72f, y + s * .02f, x + s * .98f, y + s * .08f);
+        GdipDrawLine(g, p, x + s * .98f, y + s * .08f, x + s * .90f, y + s * .34f);
+    } else { /* lock: shackle + body */
+        GdipDrawArc(g, p, x + s * .23f, y, s * .54f, s * .58f, 180, 180);
+        GdipDrawRectangle(g, p, x + s * .12f, y + s * .42f, s * .76f, s * .52f);
+        GdipDrawLine(g, p, x + s * .50f, y + s * .56f, x + s * .50f, y + s * .76f);
+    }
+    GdipDeletePen(p);
+}
 static void PowerDraw(PopCtx *c, GpGraphics *g) {
     PowerU *u = (PowerU *)c->u;
     static const WCHAR *nm[3] = { L"关机", L"重启", L"锁屏" };
@@ -8703,11 +10526,7 @@ static void PowerDraw(PopCtx *c, GpGraphics *g) {
         ARGB bg = (u->hover == k) ? (g_dark ? ARGBC(80, 255, 255, 255) : ARGBC(40, 0, 0, 0)) : (g_dark ? ARGBC(46, 255, 255, 255) : ARGBC(18, 0, 0, 0));
         FillRR(g, bg, x0, y, W - Sc(24), Sc(40), Sc(12));
         float gx = x0 + Sc(14), gy = y + Sc(10), gs = Sc(20);
-        GpPen *p;
-        GdipCreatePen1(tc, Sc(2), 2, &p);
-        GdipDrawArc(g, p, gx, gy + Sc(2), gs, gs, -50, 280);
-        GdipDrawLine(g, p, gx + gs / 2, gy - Sc(2), gx + gs / 2, gy + Sc(8));
-        GdipDeletePen(p);
+        DrawPowerActionGlyph(g, gx, gy, gs, k, tc);
         DrawTextBox(g, nm[k], g_font, x0 + Sc(44), y + Sc(9), W - Sc(70), Sc(24), tc, TRUE);
     }
 }
@@ -8763,9 +10582,12 @@ static BOOL TrayFlyoutOpen(void) {
     }
     return FALSE;
 }
-/* Release every key this gesture may have pressed. Whether the worker succeeded, was swallowed by
-   UIPI or had to bail out early, the shell is never left with a logical Windows key stuck down. */
-static void TrayReleaseKeys(void) {
+/* the chevron that reveals the hidden icons, Win10 and Win11, zh and en */
+static const WCHAR *const g_trayChev[] = { L"显示隐藏的图标", L"Show hidden icons", L"Hidden icons", L"隐藏的图标" };
+
+/* Release every key this gesture may have pressed, on every exit path: a half-delivered Win+B used
+   to leave the Windows key logically down and made the whole desktop behave as if Ctrl/Alt was held. */
+static void TrayKeyUpAll(void) {
     INPUT in[3];
     ZeroMemory(in, sizeof in);
     in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_LWIN; in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
@@ -8774,24 +10596,25 @@ static void TrayReleaseKeys(void) {
     SendInput(3, in, sizeof(INPUT));
 }
 
-/* One key stroke through SendInput, which reports whether the shell accepted the whole sequence.
-   keybd_event cannot report a UIPI rejection (elevated foreground window), and a half-delivered
-   Win+B used to be followed by a blind Enter that landed in whatever window had focus. */
-static BOOL TrayKeyStroke(BOOL winKey, WORD vk) {
+/* Win+B through SendInput, which reports whether the shell accepted the stroke. keybd_event cannot
+   report a UIPI rejection (elevated foreground window), and the old code then sent Enter blindly into
+   whatever window happened to hold the focus. */
+static BOOL TraySendWinB(void) {
     INPUT in[4];
-    UINT n = 0;
     ZeroMemory(in, sizeof in);
-    if (winKey) {
-        in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = VK_LWIN; in[n].ki.dwFlags = KEYEVENTF_EXTENDEDKEY; n++;
-        in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = (WORD)'B'; n++;
-        in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = (WORD)'B'; in[n].ki.dwFlags = KEYEVENTF_KEYUP; n++;
-        in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = VK_LWIN; in[n].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP; n++;
-    } else {
-        in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = vk; n++;
-        in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = vk; in[n].ki.dwFlags = KEYEVENTF_KEYUP; n++;
-    }
-    if (SendInput(n, in, sizeof(INPUT)) != n) { TrayReleaseKeys(); return FALSE; }
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_LWIN; in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = (WORD)'B';
+    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = (WORD)'B'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_LWIN; in[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    if (SendInput(4, in, sizeof(INPUT)) != 4) { TrayKeyUpAll(); return FALSE; }
     return TRUE;
+}
+static BOOL TraySendKey(WORD vk) {
+    INPUT in[2];
+    ZeroMemory(in, sizeof in);
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = vk; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    return SendInput(2, in, sizeof(INPUT)) == 2;
 }
 
 /* The taskbar was hidden by our own "permanently hide" setting: put it back once the flyout closes. */
@@ -8806,39 +10629,39 @@ static DWORD WINAPI TrayRestoreTaskbarWork(LPVOID p) {
 }
 static volatile LONG g_trayOpenBusy;
 
-/* All of the shell work runs on a worker thread. The dock's own message loop must keep answering
-   while Explorer is busy; the previous implementation sent synchronous cross-process messages to the
-   notification-area toolbar (no timeout), so a stalled shell froze the dock with it. */
+/* The whole gesture runs on a worker thread. The dock's message loop must keep answering while the
+   shell is busy: the old implementation ran on the UI thread, sent synchronous cross-process messages
+   to the notification-area toolbar (no timeout, so a stalled Explorer froze the dock with it) and then
+   slept 550 ms in the click handler. */
 static DWORD WINAPI TrayOpenWork(LPVOID p) {
     (void)p;
     HWND st = FindWindowW(L"Shell_TrayWnd", NULL);
     BOOL shownByUs = FALSE;
     if (st && cfg.taskHide == 2 && !IsWindowVisible(st)) {
-        /* Win+B cannot reach a hidden taskbar; reveal it without stealing focus, restore it below. */
+        /* Win+B cannot reach a hidden taskbar; reveal it without stealing focus and restore it below. */
         ShowWindow(st, SW_SHOWNA);
         shownByUs = TRUE;
         Sleep(80);
     }
-    if (st) {
-        /* Win+B focuses the notification area on Windows 10 and 11, Enter opens the hidden icons.
-           No cursor teleport and no blind click on the classic chevron: that used SetCursorPos plus
-           injected mouse input, so a stale toolbar rect clicked whatever sat under those pixels. */
-        if (TrayKeyStroke(TRUE, 'B')) {
-            for (int i = 0; i < 8 && !TrayFlyoutOpen(); i++) Sleep(40);
-            if (!TrayFlyoutOpen()) {
-                TrayKeyStroke(FALSE, VK_RETURN);
-                for (int i = 0; i < 6 && !TrayFlyoutOpen(); i++) Sleep(40);
-                if (!TrayFlyoutOpen()) TrayKeyStroke(FALSE, VK_SPACE);
-            }
+    BOOL opened = FALSE;
+    /* Preferred: invoke the chevron through UI Automation. No cursor move, no synthetic click, so a
+       stale toolbar rect can never click whatever happens to sit under those pixels. */
+    UiaInvokeTrayButton(g_trayChev, (int)(sizeof g_trayChev / sizeof g_trayChev[0]));
+    for (int i = 0; i < 12 && !TrayFlyoutOpen(); i++) Sleep(40);
+    opened = TrayFlyoutOpen();
+    if (!opened && st && TraySendWinB()) {
+        for (int i = 0; i < 8 && !TrayFlyoutOpen(); i++) Sleep(40);
+        if (!TrayFlyoutOpen()) {
+            TraySendKey(VK_RETURN);
+            for (int i = 0; i < 6 && !TrayFlyoutOpen(); i++) Sleep(40);
         }
-        TrayReleaseKeys();
+        opened = TrayFlyoutOpen();
     }
+    TrayKeyUpAll();
     if (shownByUs && IsWindow(st)) {
-        HANDLE t = NULL;
-        if (TrayFlyoutOpen()) {
-            t = CreateThread(NULL, 0, TrayRestoreTaskbarWork, (LPVOID)st, 0, NULL);   /* keep it up while in use */
-            if (t) CloseHandle(t);
-            else ShowWindow(st, SW_HIDE);
+        if (opened) {
+            HANDLE t = CreateThread(NULL, 0, TrayRestoreTaskbarWork, (LPVOID)st, 0, NULL);
+            if (t) CloseHandle(t); else ShowWindow(st, SW_HIDE);
         } else {
             ShowWindow(st, SW_HIDE);
         }
@@ -8848,9 +10671,9 @@ static DWORD WINAPI TrayOpenWork(LPVOID p) {
 }
 
 static void TrayOpen(void) {
-    /* An open flyout must not be "opened" again: the old code re-sent Win+B + Enter, which activated
-       the first hidden icon and launched a random app. Rapid dock clicks are ignored while one
-       gesture is still running instead of stacking injected key sequences. */
+    /* An open flyout must not be "opened" again: re-running the gesture activated the first hidden
+       icon and launched a random app. Repeated dock clicks are ignored while one gesture is running
+       instead of stacking injected key sequences. */
     if (TrayFlyoutOpen()) return;
     if (InterlockedCompareExchange(&g_trayOpenBusy, 1, 0) != 0) return;
     HANDLE t = CreateThread(NULL, 0, TrayOpenWork, NULL, 0, NULL);
@@ -8873,16 +10696,30 @@ static void SbDraw(HWND h);
 
 static void SbGeom(int *x, int *y, int *w, int *h) {
     int side = cfg.sbFloat ? Sc(cfg.sbSideGap) : 0;
+    int dockMon = (g_monOverride >= 0) ? g_monOverride : cfg.monitor;
+    int sel = (cfg.sbMonitor <= 0) ? dockMon : (cfg.sbMonitor - 1);
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof mi);
+    mi.cbSize = sizeof mi;
+    if (sel >= 0 && sel < g_nmon) GetMonitorInfoW(g_mons[sel], &mi);
+    else GetMonitorInfoW(MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
     *h = Sc(cfg.sbHeight);
-    *w = (g_mi.rcMonitor.right - g_mi.rcMonitor.left) - 2 * side;
-    *x = g_mi.rcMonitor.left + side;
-    int base = cfg.sbMaxAvoid ? g_mi.rcMonitor.top : g_mi.rcWork.top;
+    *w = (mi.rcMonitor.right - mi.rcMonitor.left) - 2 * side;
+    *x = mi.rcMonitor.left + side;
+    int base = cfg.sbMaxAvoid ? mi.rcMonitor.top : mi.rcWork.top;
     *y = base + cfg.sbTopGap;
 }
 
 static RECT g_sbR[12];   /* 0 MiniDock, 1 clock, 2 CC, 3 tray, 4 cpu, 5 battery, 6 bell, 7 wifi, 8 volume, 9 bluetooth, 10 IME, 11 focus mode */
 static BOOL g_sbGameSuppressed;
-static int g_sbHover = -1;
+static int g_sbHover = -1, g_sbPress = -1;
+static float g_sbHA[12], g_sbPA[12];   /* eased hover / press amount of each top-bar slot (0..1) */
+static DWORD g_sbAnimTick;
+static float SbBack(float a) {   /* ease-out with a little overshoot: the highlight springs into place */
+    a = a < 0.f ? 0.f : a > 1.f ? 1.f : a;
+    float c1 = 1.2f, q = a - 1.f;
+    return 1.f + (c1 + 1.f) * q * q * q + c1 * q * q;
+}
 static void ShowSystemMenu(void);
 static void ShowWifiPopup(void);
 static void ShowBtPopup(void);
@@ -8894,6 +10731,122 @@ static int SbBattery(int *chg) {
     if (!GetSystemPowerStatus(&ps) || ps.BatteryLifePercent == 255) return -1;
     if (chg) *chg = (ps.ACLineStatus == 1);
     return ps.BatteryLifePercent;
+}
+
+/* ---- 电池健康：毛玻璃弹窗（状态栏电池 / Dock 电池小组件共用同一个面板） ----
+   WMI 在个别机型上会卡住数秒，所以读取放在后台线程，弹窗先显示“读取中”，数据到达后自动刷新。
+   BattU 由弹窗与线程共同持有（引用计数），最后一个释放者负责 HeapFree，弹窗提前关闭也不会悬空。 */
+typedef struct { volatile LONG ref, done; BOOL ok; MiniDockBatteryHealth b; } BattU;
+static void BattRelease(BattU *u) { if (InterlockedDecrement(&u->ref) == 0) HeapFree(GetProcessHeap(), 0, u); }
+static DWORD WINAPI BattThread(LPVOID p) {
+    BattU *u = (BattU *)p;
+    u->ok = MiniDockQueryBatteryHealth(&u->b);
+    InterlockedExchange(&u->done, 1);
+    BattRelease(u);
+    return 0;
+}
+static void BattWh(WCHAR *out, DWORD mwh) { wsprintfW(out, L"%lu.%02lu Wh", (unsigned long)(mwh / 1000), (unsigned long)((mwh % 1000) / 10)); }
+static void BattRow(GpGraphics *g, float x, float y, float w, const WCHAR *k, const WCHAR *v, ARGB tc, ARGB sub) {
+    DrawTextBox(g, k, g_font, x, y, w * 0.5f, (float)Sc(24), sub, TRUE);
+    DrawTextBoxR(g, v, g_font, x + w * 0.4f, y, w * 0.6f, (float)Sc(24), tc);
+}
+static void BattDraw(PopCtx *c, GpGraphics *g) {
+    BattU *u = (BattU *)c->u;
+    ARGB tc = g_dark ? ARGBC(255, 242, 242, 246) : ARGBC(255, 28, 28, 34), sub = g_dark ? ARGBC(255, 150, 154, 168) : ARGBC(255, 112, 116, 130);
+    float x0 = (float)(PM + Sc(18)), cw = (float)(c->W - 2 * PM - Sc(36)), y = (float)(PM + Sc(14));
+    SYSTEM_POWER_STATUS ps;
+    BOOL have = GetSystemPowerStatus(&ps) && ps.BatteryLifePercent != 255 && ps.BatteryFlag != 128;
+    int pct = have ? ps.BatteryLifePercent : -1;
+    BOOL charging = have && (ps.BatteryFlag & 8);
+    WCHAR t[96];
+    DrawTextBox(g, L"电池", g_fontTitle, x0, y, cw * 0.5f, (float)Sc(34), tc, TRUE);
+    if (have) { wsprintfW(t, L"%d%%", pct); DrawTextBoxR(g, t, g_fontTitle, x0 + cw * 0.5f, y, cw * 0.5f, (float)Sc(34), tc); }
+    y += Sc(42);
+    if (have) {
+        float bw = (float)Sc(46), bh = (float)Sc(21);
+        MIcoBattery(g, x0, y + Sc(3), bw, bh, pct, charging || ps.ACLineStatus == 1, tc);
+        DrawTextBox(g, charging ? L"正在充电" : ps.ACLineStatus == 1 ? L"已接通电源" : L"使用电池供电", g_font, x0 + bw + Sc(14), y - Sc(2), cw - bw - Sc(14), (float)Sc(24), tc, TRUE);
+        if (ps.ACLineStatus != 1 && ps.BatteryLifeTime != 0xFFFFFFFFu) {
+            wsprintfW(t, L"预计还能使用 %lu 小时 %lu 分", (unsigned long)(ps.BatteryLifeTime / 3600), (unsigned long)(ps.BatteryLifeTime % 3600 / 60));
+            DrawTextBox(g, t, g_font, x0 + bw + Sc(14), y + Sc(20), cw - bw - Sc(14), (float)Sc(24), sub, TRUE);
+        }
+    } else DrawTextBox(g, L"未检测到电池", g_font, x0, y, cw, (float)Sc(24), sub, TRUE);
+    y += Sc(48);
+    FillRR(g, g_dark ? ARGBC(40, 255, 255, 255) : ARGBC(26, 0, 0, 0), x0, y, cw, 1.f, 0.5f);
+    y += Sc(12);
+    DrawTextBox(g, L"电池健康", g_fontBold, x0, y, cw * 0.5f, (float)Sc(24), tc, TRUE);
+    if (!u->done) {
+        DrawTextBoxR(g, L"读取中…", g_font, x0 + cw * 0.5f, y, cw * 0.5f, (float)Sc(24), sub);
+        c->live = TRUE;
+        return;
+    }
+    c->live = FALSE;
+    if (!u->ok) {
+        y += Sc(30);
+        DrawTextBox(g, L"Windows 未能从电池固件读取到健康数据。设备可能没有电池，或固件没有提供容量 / 循环次数；MiniDock 不会用估算值冒充真实数据。", g_font, x0, y, cw, (float)Sc(86), sub, TRUE);
+        return;
+    }
+    const MiniDockBatteryHealth *b = &u->b;
+    BOOL hasH = b->has_design_capacity && b->has_full_charge_capacity && b->design_capacity_mWh;
+    if (hasH) {
+        int hp = (int)b->health_percent;
+        ARGB hc = hp >= 80 ? ARGBC(255, 52, 199, 89) : hp >= 60 ? ARGBC(255, 255, 159, 10) : ARGBC(255, 255, 69, 58);
+        wsprintfW(t, L"%d%%  %s", hp, hp >= 80 ? L"良好" : hp >= 60 ? L"一般" : L"建议更换");
+        DrawTextBoxR(g, t, g_fontBold, x0 + cw * 0.4f, y, cw * 0.6f, (float)Sc(24), hc);
+        y += Sc(32);
+        FillRR(g, g_dark ? ARGBC(46, 255, 255, 255) : ARGBC(26, 0, 0, 0), x0, y, cw, (float)Sc(8), Sc(4.f));
+        FillRR(g, hc, x0, y, cw * hp / 100.f, (float)Sc(8), Sc(4.f));
+        y += Sc(22);
+    } else {
+        DrawTextBoxR(g, L"暂不可用", g_font, x0 + cw * 0.5f, y, cw * 0.5f, (float)Sc(24), sub);
+        y += Sc(34);
+    }
+    if (b->has_design_capacity) BattWh(t, b->design_capacity_mWh); else lstrcpyW(t, L"暂不可用");
+    BattRow(g, x0, y, cw, L"设计容量", t, tc, sub); y += Sc(28);
+    if (b->has_full_charge_capacity) BattWh(t, b->full_charge_capacity_mWh); else lstrcpyW(t, L"暂不可用");
+    BattRow(g, x0, y, cw, L"当前满充容量", t, tc, sub); y += Sc(28);
+    if (b->has_cycle_count) wsprintfW(t, L"%lu 次", (unsigned long)b->cycle_count); else lstrcpyW(t, L"暂不可用");
+    BattRow(g, x0, y, cw, L"循环次数", t, tc, sub);
+}
+static void ShowBattPopup(void) {
+    if (GetTickCount() - g_popupClosedTick < 350) return;
+    BattU *u = (BattU *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(BattU));
+    PopCtx *c = (PopCtx *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PopCtx));
+    if (!u || !c) { if (u) HeapFree(GetProcessHeap(), 0, u); if (c) HeapFree(GetProcessHeap(), 0, c); return; }
+    u->ref = 2;
+    HANDLE th = CreateThread(NULL, 0, BattThread, u, 0, NULL);
+    if (th) CloseHandle(th); else { u->ref = 1; u->ok = FALSE; u->done = 1; }
+    c->u = u; c->draw = BattDraw; c->live = TRUE;
+    PopRun(&g_wScr[W_BATT], Sc(340), Sc(300), c);
+    HeapFree(GetProcessHeap(), 0, c);
+    BattRelease(u);
+}
+
+/* Dock 小组件：图标就是实时电量（每 4 秒读一次系统电源状态，其余时间用缓存，不额外耗电） */
+static void DrawBattWidget(GpGraphics *g, float x, float y, float w, float h) {
+    static DWORD tk;
+    static int pct = -1, chg;
+    DWORD now = GetTickCount();
+    if (!tk || now - tk > 4000) { tk = now | 1; chg = 0; pct = SbBattery(&chg); }
+    ARGB c = g_dark ? ARGBC(235, 245, 245, 250) : ARGBC(232, 30, 32, 40);
+    float bh = (h < w ? h : w) * 0.34f, bw = bh * 2.05f;
+    WCHAR t[8];
+    if ((cfg.wideMask & (1 << W_BATT)) && pct >= 0) {   /* 双倍宽度：图标 + 百分比 */
+        wsprintfW(t, L"%d%%", pct);
+        float tw = TextWidth(g, t, g_fontBold) + 2, gap = bh * 0.35f;
+        if (bw + gap + tw > w - 2) {   /* 双倍宽度空间不足时收缩电池图标，保证百分比不被裁掉 */
+            float avail = w - 2 - tw - gap;
+            if (avail < bh * 1.2f) { gap = bh * 0.18f; avail = w - 2 - tw - gap; }
+            if (avail > bh * 0.9f) bw = avail;
+        }
+        float x0 = x + (w - (bw + gap + tw)) / 2;
+        MIcoBattery(g, x0, y + (h - bh) / 2, bw, bh, pct, chg != 0, c);
+        DrawTextBox(g, t, g_fontBold, x0 + bw + gap, y, tw, h, c, TRUE);
+    } else {
+        float oy = pct >= 0 ? h * 0.10f : 0.f;
+        MIcoBattery(g, x + (w - bw) / 2, y + (h - bh) / 2 - oy, bw, bh, pct < 0 ? 0 : pct, chg != 0, c);
+        if (pct >= 0) { wsprintfW(t, L"%d", pct); DrawCentered(g, t, g_fS, x, y + h * 0.60f, w, h * 0.30f, c); }
+    }
 }
 
 /* small icon cache for the notification apps shown in the status bar */
@@ -9023,8 +10976,8 @@ static void SbDraw(HWND h) {
     if (a < 1) a = 1;   /* retain a barely visible hit-test pixel; visually this is effectively transparent */
     float rad = (float)cfg.sbRadius;
     ARGB bgc;
-    if (cfg.sbColor >= 0) bgc = cfg.sbFrost ? ARGBC(a, GetRValue(cfg.sbColor), GetGValue(cfg.sbColor), GetBValue(cfg.sbColor)) : ARGBC(255, GetRValue(cfg.sbColor), GetGValue(cfg.sbColor), GetBValue(cfg.sbColor));
-    else bgc = cfg.sbFrost ? (dk ? ARGBC(a, 30, 32, 40) : ARGBC(a, 240, 242, 248)) : (dk ? ARGBC(255, 30, 32, 40) : ARGBC(255, 240, 242, 248));
+    if (cfg.sbColor >= 0) bgc = (cfg.sbFrost && !EcoActive()) ? ARGBC(a, GetRValue(cfg.sbColor), GetGValue(cfg.sbColor), GetBValue(cfg.sbColor)) : ARGBC(255, GetRValue(cfg.sbColor), GetGValue(cfg.sbColor), GetBValue(cfg.sbColor));
+    else bgc = (cfg.sbFrost && !EcoActive()) ? (dk ? ARGBC(a, 30, 32, 40) : ARGBC(a, 240, 242, 248)) : (dk ? ARGBC(255, 30, 32, 40) : ARGBC(255, 240, 242, 248));
     FillRR(g, bgc, 0, 0, (float)W, (float)H, rad);   /* full width: flush with the screen edges */
     if (cfg.sbBorder && rad > 0) StrokeRR(g, dk ? ARGBC(50, 255, 255, 255) : ARGBC(40, 0, 0, 0), 1, 0, 0, (float)W, (float)H, rad);
 
@@ -9046,9 +10999,15 @@ static void SbDraw(HWND h) {
     WCHAR d[48], t[16];
     wsprintfW(d, L"%d月%d日 周%s", st.wMonth, st.wDay, wk[st.wDayOfWeek]);
     wsprintfW(t, L"%02d:%02d", st.wHour, st.wMinute);
-    if (g_sbHover >= 0 && g_sbHover < 12 && !IsRectEmpty(&g_sbR[g_sbHover]))
-        FillRR(g, dk ? ARGBC(46, 255, 255, 255) : ARGBC(26, 0, 0, 0), (float)g_sbR[g_sbHover].left, 3.f,
-               (float)(g_sbR[g_sbHover].right - g_sbR[g_sbHover].left), (float)H - 6.f, 8.f);
+    for (int i = 0; i < 12; i++) {   /* hover plate: fades and springs in, shrinks a little while pressed */
+        float a = g_sbHA[i], pr = g_sbPA[i];
+        if ((a < 0.01f && pr < 0.01f) || IsRectEmpty(&g_sbR[i])) continue;
+        float sc = (0.90f + 0.10f * SbBack(a)) * (1.f - 0.06f * pr);
+        float rw = (float)(g_sbR[i].right - g_sbR[i].left), rh = (float)H - 6.f;
+        int al = (int)((dk ? 46.f : 26.f) * (a > 1.f ? 1.f : a) * (1.f + 0.9f * pr));
+        FillRR(g, dk ? ARGBC(al, 255, 255, 255) : ARGBC(al, 0, 0, 0), g_sbR[i].left + rw * (1.f - sc) / 2.f, 3.f + rh * (1.f - sc) / 2.f,
+               rw * sc, rh * sc, 8.f * sc);
+    }
     for (int i = 1; i < 12; i++) SetRectEmpty(&g_sbR[i]);   /* keep [0]: the MiniDock button */
 #define SB_RECT(i, l, r) { g_sbR[i].left = (int)(l) - Sc(3); g_sbR[i].right = (int)(r) + Sc(3); g_sbR[i].top = 0; g_sbR[i].bottom = H; }
 
@@ -9112,12 +11071,7 @@ static void SbDraw(HWND h) {
     { WCHAR im[4]; lstrcpynW(im, ImeLabel(), 4); float iw = TextWidth(g, im, g_fontBold) + 4;
       x -= iw; DrawTextBox(g, im, g_fontBold, x, 0, iw, (float)H, tc, TRUE);
       SB_RECT(10, x, x + iw); x -= gap; }
-    x -= ico; { GpPen *cp = MiPen(tc, ico * 0.10f); float q = ico * 0.34f;
-      GdipDrawRectangle(g, cp, x + ico * 0.12f, iyc - ico * 0.38f, q, q);
-      GdipDrawRectangle(g, cp, x + ico * 0.54f, iyc - ico * 0.38f, q, q);
-      GdipDrawRectangle(g, cp, x + ico * 0.12f, iyc + ico * 0.04f, q, q);
-      GdipDrawRectangle(g, cp, x + ico * 0.54f, iyc + ico * 0.04f, q, q);
-      GdipDeletePen(cp); }                                                 /* separate control-centre button */
+    x -= ico; MIcoCC(g, x + ico / 2, iyc, ico, tc);                        /* 与 Dock 底部控制中心小组件同一图标 */
     SB_RECT(2, x, x + ico);
     x -= gap;
     if (cfg.resMon) {
@@ -9143,22 +11097,60 @@ static void SbAnchor(int wid, int cx0, int cy0) {
     g_wScr[wid].right = r.left + cx0 + Sc(8); g_wScr[wid].bottom = r.top + cy0 + Sc(8);
 }
 
+/* one tick of the hover / press easing; the timer only runs while something is still moving */
+static void SbAnimStep(HWND h) {
+    DWORD now = GetTickCount();
+    float dt = g_sbAnimTick ? (float)(now - g_sbAnimTick) : 15.f;
+    g_sbAnimTick = now;
+    if (dt > 64.f) dt = 64.f;
+    float st = dt / (float)(cfg.sbAnimMs < 40 ? 40 : cfg.sbAnimMs), moving = 0.f;
+    for (int i = 0; i < 12; i++) {
+        float th = (i == g_sbHover) ? 1.f : 0.f, tp = (i == g_sbPress) ? 1.f : 0.f;
+        g_sbHA[i] = g_sbHA[i] < th ? (th - g_sbHA[i] < st ? th : g_sbHA[i] + st) : (g_sbHA[i] - th < st ? th : g_sbHA[i] - st);
+        g_sbPA[i] = g_sbPA[i] < tp ? (tp - g_sbPA[i] < st * 2.f ? tp : g_sbPA[i] + st * 2.f) : (g_sbPA[i] - tp < st * 2.f ? tp : g_sbPA[i] - st * 2.f);
+        if (g_sbHA[i] != th || g_sbPA[i] != tp) moving = 1.f;
+    }
+    SbDraw(h);
+    if (moving == 0.f) { KillTimer(h, 10); g_sbAnimTick = 0; }
+}
+static void SbHoverKick(HWND h) {
+    if (!cfg.sbAnim) {   /* animation off: the plate switches instantly, no timer at all */
+        for (int i = 0; i < 12; i++) { g_sbHA[i] = (i == g_sbHover) ? 1.f : 0.f; g_sbPA[i] = (i == g_sbPress) ? 1.f : 0.f; }
+        SbDraw(h);
+        return;
+    }
+    if (!g_sbAnimTick) g_sbAnimTick = GetTickCount() - 8;
+    SetTimer(h, 10, 15, NULL);
+    SbAnimStep(h);
+}
+
 static LRESULT CALLBACK SbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_LBUTTONDOWN: {
+        if (cfg.sbAnim && cfg.sbPress) {
+            POINT p = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+            int hit = -1;
+            for (int i = 0; i < 12; i++) if (!IsRectEmpty(&g_sbR[i]) && PtInRect(&g_sbR[i], p)) hit = i;
+            if (hit != g_sbPress) { g_sbPress = hit; SbHoverKick(h); }
+        }
+        return 0;
+    }
     case WM_LBUTTONUP: {
         int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
         POINT p = { x, y };
+        if (g_sbPress != -1) { g_sbPress = -1; SbHoverKick(h); }
         if (PtInRect(&g_sbR[0], p)) ShowSystemMenu();
         else if (PtInRect(&g_sbR[1], p)) { SbAnchor(W_CLOCK, (g_sbR[1].left + g_sbR[1].right) / 2, Sc(18)); ShowCalendar(); }
         else if (PtInRect(&g_sbR[3], p)) TrayOpen();
         else if (PtInRect(&g_sbR[4], p)) { SbAnchor(W_RES, (g_sbR[4].left + g_sbR[4].right) / 2, Sc(18)); ShowResMon(); }
+        else if (PtInRect(&g_sbR[5], p)) { SbAnchor(W_BATT, (g_sbR[5].left + g_sbR[5].right) / 2, Sc(18)); ShowBattPopup(); }
         else if (PtInRect(&g_sbR[6], p)) { SbAnchor(W_NOTIFY, (g_sbR[6].left + g_sbR[6].right) / 2, Sc(18)); ShowNotifyList(); }
         else if (PtInRect(&g_sbR[7], p)) { if (CcEthUp()) OpenCplApplet(L"ncpa.cpl", NULL); else { SbAnchor(W_CC, (g_sbR[7].left + g_sbR[7].right) / 2, Sc(18)); ShowWifiPopup(); } }
         else if (PtInRect(&g_sbR[8], p)) { SbAnchor(W_CC, (g_sbR[8].left + g_sbR[8].right) / 2, Sc(18)); ShowVolPopup(); }
         else if (PtInRect(&g_sbR[9], p)) { SbAnchor(W_CC, (g_sbR[9].left + g_sbR[9].right) / 2, Sc(18)); ShowBtPopup(); }
         else if (PtInRect(&g_sbR[10], p)) ToggleIme();
         else if (PtInRect(&g_sbR[11], p)) ShowModeMenu();
-        else if (PtInRect(&g_sbR[2], p) || PtInRect(&g_sbR[5], p)) { SbAnchor(W_CC, (g_sbR[2].left + g_sbR[2].right) / 2, Sc(18)); ShowCtrlCenter(); }
+        else if (PtInRect(&g_sbR[2], p)) { SbAnchor(W_CC, (g_sbR[2].left + g_sbR[2].right) / 2, Sc(18)); ShowCtrlCenter(); }
         return 0;
     }
     case WM_RBUTTONUP: {   /* context menu for the exact top-bar widget under the pointer */
@@ -9204,15 +11196,16 @@ static LRESULT CALLBACK SbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT p = { x, y };
         int hv = -1;
         for (int i = 0; i < 12; i++) if (!IsRectEmpty(&g_sbR[i]) && PtInRect(&g_sbR[i], p)) hv = i;
-        if (hv != g_sbHover) { g_sbHover = hv; SbDraw(h); }
+        if (hv != g_sbHover) { g_sbHover = hv; SbHoverKick(h); }
         TRACKMOUSEEVENT te;
         ZeroMemory(&te, sizeof te);
         te.cbSize = sizeof te; te.dwFlags = TME_LEAVE; te.hwndTrack = h;
         TrackMouseEvent(&te);
         return 0;
     }
-    case WM_MOUSELEAVE: if (g_sbHover != -1) { g_sbHover = -1; SbDraw(h); } return 0;
+    case WM_MOUSELEAVE: if (g_sbHover != -1 || g_sbPress != -1) { g_sbHover = -1; g_sbPress = -1; SbHoverKick(h); } return 0;
     case WM_TIMER:
+        if (w == 10) { SbAnimStep(h); return 0; }
         if (w == 9) KillTimer(h, 9);
         SbDraw(h);
         return 0;
@@ -9286,6 +11279,7 @@ static void SbAppBar(BOOL on) {
 
 static int g_sbX0 = -99999, g_sbY0 = -99999, g_sbW0 = -1, g_sbH0 = -1;
 static void SbTick(void) {   /* keep the bar in sync with cfg and suppress it together with the dock in game mode */
+    if (g_hwnd && cfg.sbOnly && cfg.statusBar && IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_HIDE);
     if (cfg.statusBar && GameActive()) {
         if (g_sb && IsWindowVisible(g_sb)) ShowWindow(g_sb, SW_HIDE);
         g_sbGameSuppressed = TRUE;
@@ -9326,6 +11320,11 @@ static void SbTick(void) {   /* keep the bar in sync with cfg and suppress it to
 #define LP_MAXF 60
 #define LP_MAXT 760
 #define LP_MAXC 24
+#define LP_STRIP_MAX 12      /* pinned + recent entries kept for the small launchpad's first row */
+#define LP_REC_MAX 8
+#define LP_PIN_MAX 12
+#define WM_LP_CLOSE (WM_APP + 12)
+typedef struct { WCHAR name[80]; WCHAR path[MAX_PATH]; } LpRef;
 typedef struct { WCHAR name[80]; WCHAR path[MAX_PATH]; GpBitmap *icon; } LpApp;
 typedef struct { WCHAR name[48]; int n; int app[LP_MAXC]; } LpFold;
 typedef struct { int fold, idx; } LpTop;   /* fold 0: idx = app, fold 1: idx = folder */
@@ -9348,8 +11347,20 @@ typedef struct {
     RECT scr, panel;
     FrostSnap frost;
     int cat;              /* 0 all, 1 office, 2 system, 3 tools */
+    int small;            /* compact resizable window rather than full-screen overlay */
+    RECT mon;             /* the monitor the (small) launchpad opened on: the frost snapshot covers all of it */
+    GpBitmap *bgCache; int bgW, bgH, bgDrag;
+    RECT rcSearch, rcSort, rcPlus, rcBatch;   /* header controls (the small and the full-screen layout differ) */
+    RECT clipTabR;
+    int batchEdit;
+    BYTE batchSel[LP_MAXA];
+    float tabY, tabH, stripY, stripH;
+    int dotY;
+    LpApp sa[LP_STRIP_MAX];   /* first row of the small launchpad: pinned apps, then recently used ones */
+    int spin[LP_STRIP_MAX], sn, shover;
     RECT catR[9], addR;
     WCHAR tagName[8][32]; int ntag;
+    int tagDrag; BOOL tagMoved;
     DWORD lastDraw;       /* redraw throttle: the full-screen canvas is expensive on Windows 10 */
     WCHAR pressPath[MAX_PATH];   /* the entry that was pressed, so a re-order cannot launch the wrong app */
     int pressOk;
@@ -9360,7 +11371,113 @@ typedef struct {
     DWORD cacheSig;
 } LpCtx;
 
+
+/* ======================= launchpad clipboard history =======================
+   History stays in memory only: clipboard contents can contain passwords or private text, so
+   MiniDock never writes this data to its INI or log files. */
 static void LpPath(WCHAR *out) { PathCombineW(out, g_dir, L"launchpad.dat"); }
+
+/* ---- pinned and recently used apps: lprecent.dat, one "P|R <tab> path <tab> name" line each.
+   Both the dock (every click on an app icon) and the launchpad feed it; only the UI thread touches it. ---- */
+static LpRef g_lpRec[LP_REC_MAX], g_lpPin[LP_PIN_MAX];
+static int g_nLpRec, g_nLpPin;
+static BOOL g_lpRefLoaded;
+
+static BOOL LpRefOk(const WCHAR *path) {   /* real, existing apps / files / links only */
+    if (!path || !path[0]) return FALSE;
+    if (StrCmpNIW(path, L"mdock:", 6) == 0 || StrCmpNIW(path, L"shell:", 6) == 0 || StrCmpNIW(path, L"::{", 3) == 0) return FALSE;
+    return wcsstr(path, L"://") != NULL || GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+static void LpRefSave(void) {
+    WCHAR f[MAX_PATH];
+    PathCombineW(f, g_dir, L"lprecent.dat");
+    size_t cap = (size_t)(g_nLpRec + g_nLpPin + 2) * (MAX_PATH + 100);
+    WCHAR *b = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, cap * sizeof(WCHAR));
+    if (!b) return;
+    int o = 0;
+    for (int i = 0; i < g_nLpPin; i++) o += wsprintfW(b + o, L"P\t%s\t%s\n", g_lpPin[i].path, g_lpPin[i].name);
+    for (int i = 0; i < g_nLpRec; i++) o += wsprintfW(b + o, L"R\t%s\t%s\n", g_lpRec[i].path, g_lpRec[i].name);
+    int bl = WideCharToMultiByte(CP_UTF8, 0, b, o, NULL, 0, NULL, NULL);
+    char *u = (char *)HeapAlloc(GetProcessHeap(), 0, bl + 4);
+    if (u) {
+        WideCharToMultiByte(CP_UTF8, 0, b, o, u, bl, NULL, NULL);
+        HANDLE h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, u, bl, &w, NULL); CloseHandle(h); }
+        HeapFree(GetProcessHeap(), 0, u);
+    }
+    HeapFree(GetProcessHeap(), 0, b);
+}
+static void LpRefLoad(void) {
+    if (g_lpRefLoaded) return;
+    g_lpRefLoaded = TRUE;
+    WCHAR f[MAX_PATH];
+    PathCombineW(f, g_dir, L"lprecent.dat");
+    BYTE *raw = NULL;
+    DWORD n = 0;
+    if (!ReadWhole(f, &raw, &n) || !raw) return;
+    raw[n] = 0;
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (char *)raw, (int)n, NULL, 0);
+    WCHAR *w = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (wl + 4) * sizeof(WCHAR));
+    if (w) {
+        MultiByteToWideChar(CP_UTF8, 0, (char *)raw, (int)n, w, wl);
+        WCHAR *line = w;
+        while (line && *line) {
+            WCHAR *nl = wcschr(line, L'\n');
+            if (nl) *nl = 0;
+            int ll = lstrlenW(line);
+            if (ll && line[ll - 1] == L'\r') line[ll - 1] = 0;
+            WCHAR *p1 = wcschr(line, L'\t'), *p2 = p1 ? wcschr(p1 + 1, L'\t') : NULL;
+            if ((line[0] == L'P' || line[0] == L'R') && p1 && p2) {
+                *p2 = 0;
+                LpRef *r = NULL;
+                if (line[0] == L'P' && g_nLpPin < LP_PIN_MAX) r = &g_lpPin[g_nLpPin++];
+                else if (line[0] == L'R' && g_nLpRec < LP_REC_MAX) r = &g_lpRec[g_nLpRec++];
+                if (r) { lstrcpynW(r->path, p1 + 1, MAX_PATH); lstrcpynW(r->name, p2 + 1, 80); }
+            }
+            line = nl ? nl + 1 : NULL;
+        }
+        HeapFree(GetProcessHeap(), 0, w);
+    }
+    HeapFree(GetProcessHeap(), 0, raw);
+}
+static int LpPinFind(const WCHAR *path) {
+    for (int i = 0; i < g_nLpPin; i++) if (!lstrcmpiW(g_lpPin[i].path, path)) return i;
+    return -1;
+}
+static void LpRecentTouch(const WCHAR *path, const WCHAR *name) {   /* most recent first, no duplicates */
+    if (!cfg.lpRecent || !LpRefOk(path)) return;
+    LpRefLoad();
+    int at = -1;
+    for (int i = 0; i < g_nLpRec; i++) if (!lstrcmpiW(g_lpRec[i].path, path)) { at = i; break; }
+    if (at == 0) return;   /* already the newest: no disk write for repeated clicks */
+    if (at < 0) at = g_nLpRec < LP_REC_MAX ? g_nLpRec++ : LP_REC_MAX - 1;
+    memmove(&g_lpRec[1], &g_lpRec[0], sizeof(LpRef) * at);
+    lstrcpynW(g_lpRec[0].path, path, MAX_PATH);
+    lstrcpynW(g_lpRec[0].name, (name && name[0]) ? name : PathFindFileNameW(path), 80);
+    LpRefSave();
+}
+static void LpRecentRemove(const WCHAR *path) {
+    LpRefLoad();
+    for (int i = 0; i < g_nLpRec; i++)
+        if (!lstrcmpiW(g_lpRec[i].path, path)) {
+            memmove(&g_lpRec[i], &g_lpRec[i + 1], sizeof(LpRef) * (g_nLpRec - i - 1));
+            g_nLpRec--;
+            break;
+        }
+    LpRefSave();
+}
+static void LpRecentClear(void) { LpRefLoad(); g_nLpRec = 0; LpRefSave(); }
+static void LpPinToggle(const WCHAR *path, const WCHAR *name) {
+    LpRefLoad();
+    int i = LpPinFind(path);
+    if (i >= 0) { memmove(&g_lpPin[i], &g_lpPin[i + 1], sizeof(LpRef) * (g_nLpPin - i - 1)); g_nLpPin--; }
+    else if (g_nLpPin < LP_PIN_MAX) {
+        lstrcpynW(g_lpPin[g_nLpPin].path, path, MAX_PATH);
+        lstrcpynW(g_lpPin[g_nLpPin].name, name, 80);
+        g_nLpPin++;
+    }
+    LpRefSave();
+}
 
 static int LpFindApp(LpCtx *c, const WCHAR *path, const WCHAR *name) {
     for (int i = 0; i < c->na; i++) if (!lstrcmpiW(c->a[i].path, path) || (name && !lstrcmpiW(c->a[i].name, name))) return i;
@@ -9432,6 +11549,71 @@ static void LpSave(LpCtx *c) {
     HeapFree(GetProcessHeap(), 0, b);
 }
 
+
+/* UWP 与 Microsoft Store 应用：枚举 shell:AppsFolder，把它们也加入起动台。
+   以前只扫描开始菜单里的 .lnk，所以计算器、设置、照片、商店等 UWP 全部缺失。 */
+static void LpScanAppsFolder(LpCtx *c, LpApp *tmp, int *nt) {
+    IShellItem *folder = NULL;
+    if (FAILED(SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, NULL, &IID_IShellItem, (void **)&folder)) || !folder) return;
+    IEnumShellItems *en = NULL;
+    if (SUCCEEDED(folder->lpVtbl->BindToHandler(folder, NULL, &BHID_EnumItems, &IID_IEnumShellItems, (void **)&en)) && en) {
+        IShellItem *child = NULL;
+        while (*nt < LP_MAXA && en->lpVtbl->Next(en, 1, &child, NULL) == S_OK) {
+            SFGAOF attrs = 0;
+            if (SUCCEEDED(child->lpVtbl->GetAttributes(child, SFGAO_FOLDER, &attrs)) && (attrs & SFGAO_FOLDER)) {
+                child->lpVtbl->Release(child);
+                continue;   /* 跳过 AppsFolder 里的分组文件夹 */
+            }
+            PWSTR parse = NULL, disp = NULL;
+            child->lpVtbl->GetDisplayName(child, SIGDN_DESKTOPABSOLUTEPARSING, &parse);
+            child->lpVtbl->GetDisplayName(child, SIGDN_NORMALDISPLAY, &disp);
+            if (parse && disp && parse[0] && disp[0]) {
+                WCHAR full[MAX_PATH] = L"";
+                if (StrCmpNIW(parse, L"shell:", 6) == 0 || StrCmpNIW(parse, L"::{", 3) == 0 ||
+                    GetFileAttributesW(parse) != INVALID_FILE_ATTRIBUTES) {
+                    lstrcpynW(full, parse, MAX_PATH);   /* 普通 Win32 应用：直接是 exe / 快捷方式路径 */
+                } else {
+                    /* UWP / Store 应用：解析名只有 AUMID（如 Chrome、Microsoft.WindowsCalculator_...!App），
+                       需要还原成 shell:AppsFolder\<AUMID> 才能取图标和启动 */
+                    lstrcpynW(full, L"shell:AppsFolder\\", MAX_PATH);
+                    lstrcatW(full, parse);
+                }
+                if (wcsncmp(full, L"::{", 3) == 0) {   /* 回收站等 shell 特殊项，不重复加入 */
+                    if (parse) CoTaskMemFree(parse);
+                    if (disp) CoTaskMemFree(disp);
+                    child->lpVtbl->Release(child);
+                    continue;
+                }
+                BOOL dup = FALSE;
+                for (int k = 0; k < *nt; k++) if (!lstrcmpiW(tmp[k].name, disp)) dup = TRUE;   /* 与开始菜单快捷方式同名的跳过 */
+                if (!dup) {
+                    LpApp *a = &tmp[*nt];
+                    ZeroMemory(a, sizeof *a);
+                    lstrcpynW(a->path, full, MAX_PATH);
+                    lstrcpynW(a->name, disp, 128);
+                    (*nt)++;
+                }
+            }
+            if (parse) CoTaskMemFree(parse);
+            if (disp) CoTaskMemFree(disp);
+            child->lpVtbl->Release(child);
+        }
+        en->lpVtbl->Release(en);
+    }
+    folder->lpVtbl->Release(folder);
+
+    /* 控制面板不是 AppsFolder 项，单独补一条 */
+    BOOL hasCPL = FALSE;
+    for (int i = 0; i < *nt; i++) if (StrStrIW(tmp[i].name, L"控制面板") || StrCmpIW(tmp[i].path, L"shell:ControlPanelFolder") == 0) hasCPL = TRUE;
+    if (!hasCPL && *nt < LP_MAXA) {
+        LpApp *a = &tmp[*nt];
+        ZeroMemory(a, sizeof *a);
+        lstrcpynW(a->path, L"shell:ControlPanelFolder", MAX_PATH);
+        lstrcpynW(a->name, L"控制面板", 128);
+        (*nt)++;
+    }
+}
+
 static void LpLoad(LpCtx *c) {
     WCHAR f[MAX_PATH];
     LpPath(f);
@@ -9479,6 +11661,7 @@ static void LpLoad(LpCtx *c) {
     WCHAR d1[MAX_PATH], d2[MAX_PATH];
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_COMMON_PROGRAMS, NULL, 0, d1))) LpScan(c, tmp, &nt, d1, 0);
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, d2))) LpScan(c, tmp, &nt, d2, 0);
+    LpScanAppsFolder(c, tmp, &nt);
     qsort(tmp, nt, sizeof(LpApp), LpCmp);
     for (int i = 0; i < nt; i++) {
         if (i > 0 && !lstrcmpiW(tmp[i].name, tmp[i - 1].name)) continue;
@@ -9499,21 +11682,111 @@ static void LpLoad(LpCtx *c) {
 static GpBitmap *LpIcon(LpApp *a) {
     if (!a->icon) {
         if (PathMatchSpecW(a->path, L"*.lnk")) a->icon = LnkIconBitmap(a->path, 128);
+        if (!a->icon && StrCmpNIW(a->path, L"shell:", 6) == 0) {
+            IShellItemImageFactory *f = NULL;
+            if (SUCCEEDED(SHCreateItemFromParsingName(a->path, NULL, &IID_IShellItemImageFactory, (void **)&f)) && f) {
+                HBITMAP hb = NULL;
+                SIZE sz = { 128, 128 };
+                if (SUCCEEDED(f->lpVtbl->GetImage(f, sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hb)) && hb) {
+                    GdipCreateBitmapFromHBITMAP(hb, NULL, &a->icon);
+                    DeleteObject(hb);
+                }
+                f->lpVtbl->Release(f);
+            }
+        }
         if (!a->icon && !wcsstr(a->path, L"://")) a->icon = ShellIconBitmap(a->path, NULL, 128);
         if (!a->icon) a->icon = LetterTile(a->name, 128);
     }
     return a->icon;
 }
 
+/* membership of the small launchpad's first row: pinned apps first, then the recent ones; uninstalled entries vanish */
+static void LpStripBuild(LpCtx *c) {
+    for (int i = 0; i < c->sn; i++) if (c->sa[i].icon) { GdipDisposeImage(c->sa[i].icon); c->sa[i].icon = NULL; }
+    c->sn = 0;
+    if (!c->small || !cfg.lpRecent) return;
+    LpRefLoad();
+    for (int i = 0; i < g_nLpPin && c->sn < LP_STRIP_MAX; i++) {
+        if (!LpRefOk(g_lpPin[i].path)) continue;
+        ZeroMemory(&c->sa[c->sn], sizeof(LpApp));
+        lstrcpynW(c->sa[c->sn].path, g_lpPin[i].path, MAX_PATH);
+        lstrcpynW(c->sa[c->sn].name, g_lpPin[i].name, 80);
+        c->spin[c->sn++] = 1;
+    }
+    for (int i = 0; i < g_nLpRec && c->sn < LP_STRIP_MAX; i++) {
+        if (LpPinFind(g_lpRec[i].path) >= 0 || !LpRefOk(g_lpRec[i].path)) continue;
+        ZeroMemory(&c->sa[c->sn], sizeof(LpApp));
+        lstrcpynW(c->sa[c->sn].path, g_lpRec[i].path, MAX_PATH);
+        lstrcpynW(c->sa[c->sn].name, g_lpRec[i].name, 80);
+        c->spin[c->sn++] = 0;
+    }
+}
+static BOOL LpStripOn(LpCtx *c) { return c->small && cfg.lpRecent && c->sn > 0; }
+static int LpStripShow(LpCtx *c) { return c->sn < c->cols ? c->sn : c->cols; }   /* one row: as many as there are columns */
+
 static void LpLayout(LpCtx *c) {
-    c->cols = cfg.lpCols < 3 ? 3 : cfg.lpCols > 12 ? 12 : cfg.lpCols;
-    c->rows = cfg.lpRows < 2 ? 2 : cfg.lpRows > 8 ? 8 : cfg.lpRows;
+    if (c->small) {
+        /* compact window: search + sort/add buttons on one line, tabs, the pinned / recent row, then the grid.
+           Columns and rows follow the window size, so resizing really changes how many apps fit. */
+        int pad = Sc(18), bs = Sc(36), gap = Sc(8), side = Sc(24);
+        SetRect(&c->rcSort, pad, pad, pad + bs, pad + bs);
+        SetRect(&c->rcBatch, pad + bs + gap, pad, pad + bs + gap + Sc(76), pad + bs);
+        SetRect(&c->rcPlus, c->W - pad - bs, pad, c->W - pad, pad + bs);
+        SetRect(&c->rcSearch, pad + bs + gap + Sc(76) + gap * 2, pad, c->W - pad - bs * 2 - gap * 2, pad + bs);
+        int y = pad + bs + Sc(8);
+        c->tabY = (float)y; c->tabH = (float)Sc(26);
+        {   int en0 = 0; for (int e = 0; e < g_neng; e++) if (g_eng[e].on) en0++;
+            if (cfg.engOn && en0 > 0) {
+                c->tabY += (float)Sc(34) + (float)Sc(6);
+                y = (int)c->tabY;   /* 网格从标签行之后开始，避免与标签/常用应用重叠 */
+                if (cfg.lpTabs) y += Sc(26) + Sc(8);
+            } }
+        if (cfg.lpTabs) y += Sc(26) + Sc(8);
+        c->cols = (c->W - 2 * side) / Sc(118);
+        if (c->cols < 4) c->cols = 4;
+        if (c->cols > 8) c->cols = 8;
+        c->stripH = 0; c->stripY = (float)y;
+        if (LpStripOn(c)) { c->stripH = (float)Sc(108); y += Sc(108) + Sc(8); }
+        int botH = Sc(34), avail = c->H - y - botH;
+        c->rows = avail / Sc(96);
+        if (c->rows < 2) c->rows = 2;
+        if (c->rows > 6) c->rows = 6;
+        c->per = c->cols * c->rows;
+        c->gx = (float)side; c->gy = (float)y;
+        c->cw = (c->W - 2.f * side) / c->cols;
+        c->ch = (float)avail / c->rows;
+        c->is = fminf((float)Sc(60), fminf(c->cw * 0.56f, c->ch * 0.5f));
+        c->dotY = c->H - Sc(22);
+        return;
+    }
+    c->cols = (cfg.lpCols < 3 ? 3 : cfg.lpCols > 12 ? 12 : cfg.lpCols);
+    c->rows = (cfg.lpRows < 2 ? 2 : cfg.lpRows > 8 ? 8 : cfg.lpRows);
     c->per = c->cols * c->rows;
     float side = (float)Sc(70), topH = (float)Sc(124), botH = (float)Sc(146);   /* leave room for the page dots under the grid */
     c->cw = (c->W - 2 * side) / c->cols;
     c->ch = (c->H - topH - botH) / c->rows;
     c->is = fminf((float)Sc(88), fminf(c->cw * 0.56f, c->ch * 0.5f));
     c->gx = side; c->gy = topH;
+    SetRect(&c->rcSearch, (c->W - Sc(380)) / 2, Sc(40), (c->W - Sc(380)) / 2 + Sc(380), Sc(40) + Sc(44));
+    SetRect(&c->rcSort, Sc(40), Sc(40), Sc(40) + Sc(44), Sc(40) + Sc(44));
+    SetRect(&c->rcBatch, Sc(94), Sc(40), Sc(94) + Sc(76), Sc(40) + Sc(44));
+    SetRect(&c->rcPlus, c->W - Sc(84), Sc(40), c->W - Sc(84) + Sc(44), Sc(40) + Sc(44));
+    c->tabY = (float)(Sc(40) + Sc(44) + Sc(10)); c->tabH = (float)Sc(30);
+    {   /* 引擎条：标签行上方留出一行 */
+        int en = 0;
+        for (int e = 0; e < g_neng; e++) if (g_eng[e].on) en++;
+        if (en > 0) {
+            float eh = (float)Sc(34);
+            c->tabY += eh + (float)Sc(6);
+            float top2 = c->tabY + c->tabH + (float)Sc(10);
+            float bot2 = (float)Sc(146);
+            c->gy = top2;
+            c->ch = (c->H - top2 - bot2) / c->rows;
+            c->is = fminf((float)Sc(88), fminf(c->cw * 0.56f, c->ch * 0.5f));
+        }
+    }
+    c->stripH = 0; c->stripY = 0;
+    c->dotY = c->H - Sc(108);
 }
 
 static BOOL LpFiltered(LpCtx *c) { return c->q[0] || c->cat != 0; }
@@ -9530,39 +11803,84 @@ static int LpCat(const LpApp *a) {
     return 3;
 }
 
-static int LpCatOf(LpCtx *c, const LpApp *a) {   /* a per-app override stored in the ini wins over the classifier */
-    int v = GetPrivateProfileIntW(L"LpCat", a->name, -1, g_ini);
+static WCHAR g_lpMetaIni[MAX_PATH];
+static const WCHAR *LpMetaIni(void) {
+    if (!g_lpMetaIni[0]) PathCombineW(g_lpMetaIni, g_dir, L"launchpad-meta.ini");
+    return g_lpMetaIni;
+}
+static int LpCatStored(const LpApp *a) {
+    int v = GetPrivateProfileIntW(L"LpCat", a->path, -1, LpMetaIni());
+    if (v >= 0 && v <= 8) return v;
+    /* One-time compatibility path for 2.0.0 metadata that lived inside MiniDock.ini. */
+    v = GetPrivateProfileIntW(L"LpCat", a->name, -1, g_ini);
+    if (v >= 1 && v <= 8) {
+        WCHAR n[8]; wsprintfW(n, L"%d", v);
+        WritePrivateProfileStringW(L"LpCat", a->path, n, LpMetaIni());
+        return v;
+    }
+    return -1;
+}
+static int LpCatOf(LpCtx *c, const LpApp *a) {
+    int v = LpCatStored(a);
+    if (v == 0) return 0; /* explicitly uncategorised (e.g. after deleting a tag) */
     if (v >= 1 && v <= c->ntag) return v;
     int av = LpCat(a);
     return av > c->ntag ? c->ntag : (av < 1 ? 1 : av);
 }
-
 static void LpSetCat(LpCtx *c, int ai, int cat) {
-    if (cat < 0) WritePrivateProfileStringW(L"LpCat", c->a[ai].name, NULL, g_ini);
-    else { WCHAR v[8]; wsprintfW(v, L"%d", cat); WritePrivateProfileStringW(L"LpCat", c->a[ai].name, v, g_ini); }
+    if (!c || ai < 0 || ai >= c->na) return;
+    if (cat < 0) WritePrivateProfileStringW(L"LpCat", c->a[ai].path, NULL, LpMetaIni());
+    else { WCHAR v[8]; wsprintfW(v, L"%d", cat); WritePrivateProfileStringW(L"LpCat", c->a[ai].path, v, LpMetaIni()); }
 }
-
 static void LpTagLoad(LpCtx *c) {
+    /* Read the old values first, then let the independent metadata file override them. */
     c->ntag = GetPrivateProfileIntW(L"LpTags", L"N", 3, g_ini);
     if (c->ntag < 1) c->ntag = 1;
     if (c->ntag > 8) c->ntag = 8;
     for (int i = 0; i < c->ntag; i++) {
-        WCHAR k[8];
-        wsprintfW(k, L"T%d", i + 1);
+        WCHAR k[8]; wsprintfW(k, L"T%d", i + 1);
         GetPrivateProfileStringW(L"LpTags", k, L"", c->tagName[i], 32, g_ini);
         if (!c->tagName[i][0]) lstrcpynW(c->tagName[i], i == 0 ? L"办公" : i == 1 ? L"系统" : i == 2 ? L"工具" : L"标签", 32);
     }
-}
-
-static void LpTagSave(LpCtx *c) {
-    WCHAR v[8];
-    wsprintfW(v, L"%d", c->ntag);
-    WritePrivateProfileStringW(L"LpTags", L"N", v, g_ini);
-    for (int i = 0; i < c->ntag; i++) {
-        WCHAR k[8];
-        wsprintfW(k, L"T%d", i + 1);
-        WritePrivateProfileStringW(L"LpTags", k, c->tagName[i], g_ini);
+    int n = GetPrivateProfileIntW(L"LpTags", L"N", -1, LpMetaIni());
+    if (n >= 1 && n <= 8) c->ntag = n;
+    else { /* first launch after update: migrate old labels out of MiniDock.ini immediately */
+        WCHAR count[8]; wsprintfW(count, L"%d", c->ntag);
+        WritePrivateProfileStringW(L"LpTags", L"N", count, LpMetaIni());
+        for (int i = 0; i < c->ntag; i++) { WCHAR k[8]; wsprintfW(k, L"T%d", i + 1); WritePrivateProfileStringW(L"LpTags", k, c->tagName[i], LpMetaIni()); }
     }
+    for (int i = 0; i < c->ntag; i++) {
+        WCHAR k[8], val[32]; wsprintfW(k, L"T%d", i + 1);
+        GetPrivateProfileStringW(L"LpTags", k, L"", val, 32, LpMetaIni());
+        if (val[0]) lstrcpynW(c->tagName[i], val, 32);
+    }
+}
+static void LpTagSave(LpCtx *c) {
+    WCHAR v[8]; wsprintfW(v, L"%d", c->ntag);
+    WritePrivateProfileStringW(L"LpTags", L"N", v, LpMetaIni());
+    for (int i = 0; i < c->ntag; i++) {
+        WCHAR k[8]; wsprintfW(k, L"T%d", i + 1);
+        WritePrivateProfileStringW(L"LpTags", k, c->tagName[i], LpMetaIni());
+    }
+}
+static int LpMoveCatValue(int v, int from, int to) {
+    if (v < 1) return v;
+    int f = from + 1, t = to + 1;
+    if (v == f) return t;
+    if (from < to && v > f && v <= t) return v - 1;
+    if (to < from && v >= t && v < f) return v + 1;
+    return v;
+}
+static void LpCatFilter(LpCtx *c);
+static void LpTagMove(LpCtx *c, int from, int to) {
+    if (!c || from < 0 || to < 0 || from >= c->ntag || to >= c->ntag || from == to) return;
+    WCHAR tmp[32]; lstrcpynW(tmp, c->tagName[from], 32);
+    if (from < to) for (int i = from; i < to; i++) lstrcpynW(c->tagName[i], c->tagName[i + 1], 32);
+    else for (int i = from; i > to; i--) lstrcpynW(c->tagName[i], c->tagName[i - 1], 32);
+    lstrcpynW(c->tagName[to], tmp, 32);
+    for (int i = 0; i < c->na; i++) { int v = LpCatStored(&c->a[i]); if (v > 0) { int nv = LpMoveCatValue(v, from, to); if (nv != v) { WCHAR t[8]; wsprintfW(t, L"%d", nv); WritePrivateProfileStringW(L"LpCat", c->a[i].path, t, LpMetaIni()); } } }
+    if (c->cat > 0) c->cat = LpMoveCatValue(c->cat, from, to);
+    LpTagSave(c); LpCatFilter(c);
 }
 
 static void LpCatFilter(LpCtx *c) {
@@ -9612,14 +11930,14 @@ static void LpDrawCell(LpCtx *c, GpGraphics *g, int k, float x, float y, ARGB tc
         if (t->fold) { LpDrawFolderIcon(g, c, &c->f[t->idx], ix, iy, c->is); name = c->f[t->idx].name; }
         else { LpApp *a = &c->a[t->idx]; GpBitmap *ic = LpIcon(a); if (ic) DrawIconPlated(g, ic, ix, iy, c->is, (float)cfg.plateRadius); name = a->name; }
     }
-    DrawTextBox(g, name, g_font, x + 4, iy + c->is + 6, c->cw - 8, (float)Sc(36), ghost ? ARGBC(110, 200, 200, 200) : tc, FALSE);
+    if (cfg.labels) DrawTextBox(g, name, g_font, x + 4, iy + c->is + 6, c->cw - 8, (float)Sc(36), ghost ? ARGBC(110, 200, 200, 200) : tc, FALSE);
 }
 
 static DWORD LpCacheSig(LpCtx *c) {
     DWORD h = 2166136261u;
-    int v[11] = { c->nt, c->nv, c->cat, c->cols, c->rows, (int)c->is, (int)c->cw, (int)c->ch,
-                  g_dark, cfg.plateMode, cfg.plateRadius };
-    for (int i = 0; i < 11; i++) { h ^= (DWORD)v[i]; h *= 16777619u; }
+    int v[13] = { c->nt, c->nv, c->cat, c->cols, c->rows, (int)c->is, (int)c->cw, (int)c->ch,
+                  g_dark, cfg.plateMode, cfg.plateRadius, (int)c->gx, (int)c->gy };
+    for (int i = 0; i < 13; i++) { h ^= (DWORD)v[i]; h *= 16777619u; }
     h ^= Fnv(c->q); h *= 16777619u;
     for (int i = 0; i < c->nt; i++) { h ^= (DWORD)(c->top[i].fold * 100003 + c->top[i].idx); h *= 16777619u; }
     for (int i = 0; i < c->nv; i++) { h ^= (DWORD)c->vis[i] + 7u; h *= 16777619u; }
@@ -9683,49 +12001,150 @@ static void LpFoldPanelLayout(LpCtx *c) {
     c->panel.right = (int)(c->panel.left + pw); c->panel.bottom = (int)(c->panel.top + ph);
 }
 
+/* first row of the small launchpad: pinned apps (accent dot) followed by the recently used ones */
+static void LpDrawStrip(LpCtx *c, GpGraphics *g, ARGB tc, ARGB sub) {
+    int show = LpStripShow(c);
+    float y0 = c->stripY, cy = y0 + Sc(18), chh = c->stripH - Sc(18) - Sc(2);
+    float is = fminf(c->is, (float)Sc(52));
+    DrawTextBox(g, L"固定与最近使用", g_fS, c->gx + 4, y0, (float)Sc(220), (float)Sc(16), sub, TRUE);
+    for (int k = 0; k < show; k++) {
+        LpApp *a = &c->sa[k];
+        float x = c->gx + k * c->cw;
+        if (k == c->shover) FillRR(g, g_dark ? ARGBC(46, 255, 255, 255) : ARGBC(34, 0, 0, 0), x + 4, cy, c->cw - 8, chh, 16);
+        float ix = x + (c->cw - is) / 2, iy = cy + Sc(8);
+        GpBitmap *ic = LpIcon(a);
+        if (ic) DrawIconPlated(g, ic, ix, iy, is, (float)cfg.plateRadius);
+        if (c->spin[k]) FillRR(g, CcAccent(), ix + is - Sc(4), iy - Sc(4), (float)Sc(10), (float)Sc(10), (float)Sc(5));
+        if (cfg.labels) DrawTextBox(g, a->name, g_font, x + 4, iy + is + 4, c->cw - 8, (float)Sc(30), tc, FALSE);
+    }
+    FillRR(g, g_dark ? ARGBC(40, 255, 255, 255) : ARGBC(34, 0, 0, 0), c->gx, c->stripY + c->stripH + Sc(2), c->W - 2 * c->gx, 1.f, 0.f);
+}
+static int LpStripAt(LpCtx *c, int x, int y) {
+    if (!LpStripOn(c)) return -1;
+    if (y < c->stripY + Sc(18) || y >= c->stripY + c->stripH || x < c->gx) return -1;
+    int k = (int)((x - c->gx) / c->cw);
+    return k < LpStripShow(c) ? k : -1;
+}
+
+static void LpDrawClipIn(LpCtx *c, GpGraphics *g);
+static BOOL LpClipClickIn(LpCtx *c, HWND h, int x, int y);
 static void LpDraw(LpCtx *c, HWND h) {
     c->lastDraw = GetTickCount();
     GpGraphics *g = c->cv.g;
     GdipGraphicsClear(g, 0);
     int lpo = cfg.lpOpacity < 0 ? 0 : (cfg.lpOpacity > 100 ? 100 : cfg.lpOpacity);
-    if (cfg.lpFrost && c->frost.gp && !c->dragging) {   /* skip the blur while dragging so the icon tracks the cursor */
-        FrostSnapPaint(g, &c->frost, 0, 0, (float)c->W, (float)c->H, 0.f, lpo / 100.f);
-        FillRR(g, g_dark ? ARGBC(132 * lpo / 100, 12, 13, 18) : ARGBC(128 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, 0.f);
-    } else {
-        FillRR(g, g_dark ? ARGBC(232 * lpo / 100, 12, 13, 18) : ARGBC(232 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, 0);
+    float rr = c->small ? (float)Sc(22) : 0.f;   /* the compact launchpad is a rounded panel, the full one a full-screen overlay */
+    {   /* 背景（磨砂/纯色）只渲染一次并缓存：鼠标滑动时每帧只需贴一张图，避免全屏重采样造成卡顿 */
+        int dragNow = c->dragging ? 1 : 0;
+        if (!c->bgCache || c->bgW != c->W || c->bgH != c->H || c->bgDrag != dragNow) {
+            if (c->bgCache) { GdipDisposeImage(c->bgCache); c->bgCache = NULL; }
+            if (GdipCreateBitmapFromScan0(c->W, c->H, c->W * 4, PXF_PARGB, NULL, &c->bgCache) == 0 && c->bgCache) {
+                GpGraphics *g2 = NULL;
+                if (GdipGetImageGraphicsContext(c->bgCache, &g2) == 0 && g2) {
+                    GdipSetInterpolationMode(g2, 7);
+                    GdipSetPixelOffsetMode(g2, 2);
+                    if (cfg.lpFrost && !EcoActive() && c->frost.gp && !c->dragging) {
+                        if (c->small) {
+                            float fx = (float)c->frost.w / (float)(c->mon.right - c->mon.left), fy = (float)c->frost.h / (float)(c->mon.bottom - c->mon.top);
+                            FrostSnapPaintSub(g2, &c->frost, 0, 0, (float)c->W, (float)c->H, rr, lpo / 100.f,
+                                              (c->scr.left - c->mon.left) * fx, (c->scr.top - c->mon.top) * fy, c->W * fx, c->H * fy);
+                        } else FrostSnapPaint(g2, &c->frost, 0, 0, (float)c->W, (float)c->H, 0.f, lpo / 100.f);
+                        FillRR(g2, g_dark ? ARGBC(132 * lpo / 100, 12, 13, 18) : ARGBC(128 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, rr);
+                    } else {
+                        FillRR(g2, g_dark ? ARGBC(232 * lpo / 100, 12, 13, 18) : ARGBC(232 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, rr);
+                    }
+                    GdipDeleteGraphics(g2);
+                }
+                c->bgW = c->W; c->bgH = c->H; c->bgDrag = dragNow;
+            }
+        }
+        if (c->bgCache) GdipDrawImageRectRect(g, c->bgCache, 0.f, 0.f, (REAL)c->W, (REAL)c->H, 0.f, 0.f, (REAL)c->W, (REAL)c->H, 2, NULL, NULL, NULL);
     }
+    if (0) {   /* skip the blur while dragging so the icon tracks the cursor */
+        if (c->small) {   /* one snapshot of the whole monitor, taken before the window existed: crop what lies under the panel */
+            float fx = (float)c->frost.w / (float)(c->mon.right - c->mon.left), fy = (float)c->frost.h / (float)(c->mon.bottom - c->mon.top);
+            FrostSnapPaintSub(g, &c->frost, 0, 0, (float)c->W, (float)c->H, rr, lpo / 100.f,
+                              (c->scr.left - c->mon.left) * fx, (c->scr.top - c->mon.top) * fy, c->W * fx, c->H * fy);
+        } else FrostSnapPaint(g, &c->frost, 0, 0, (float)c->W, (float)c->H, 0.f, lpo / 100.f);
+        FillRR(g, g_dark ? ARGBC(132 * lpo / 100, 12, 13, 18) : ARGBC(128 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, rr);
+    } else {
+        FillRR(g, g_dark ? ARGBC(232 * lpo / 100, 12, 13, 18) : ARGBC(232 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, rr);
+    }
+    if (c->small) StrokeRR(g, g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(50, 0, 0, 0), 1.f, 0.5f, 0.5f, c->W - 1.f, c->H - 1.f, rr);
     ARGB tc = g_dark ? ARGBC(255, 240, 240, 245) : ARGBC(255, 28, 28, 34);
     ARGB sub = g_dark ? ARGBC(150, 210, 212, 222) : ARGBC(160, 70, 74, 88);
-    float sw = (float)Sc(380), sh = (float)Sc(44), sx = (c->W - sw) / 2, sy = (float)Sc(40);
+    float sx = (float)c->rcSearch.left, sy = (float)c->rcSearch.top, sw = (float)(c->rcSearch.right - c->rcSearch.left), sh = (float)(c->rcSearch.bottom - c->rcSearch.top);
     FillRR(g, g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(150, 255, 255, 255), sx, sy, sw, sh, sh / 2);
     StrokeRR(g, g_dark ? ARGBC(60, 255, 255, 255) : ARGBC(40, 0, 0, 0), 1, sx, sy, sw, sh, sh / 2);
     DrawCentered(g, c->q[0] ? c->q : L"搜索应用…（直接输入文字）", g_font, sx + Sc(16), sy, sw - Sc(32), sh, c->q[0] ? tc : sub);
     if (cfg.lpTabs) {   /* category tabs: 全部 + custom tags, plus a "+" to add more */
         int nt = 1 + c->ntag;
-        float ty0 = sy + sh + Sc(10), tw2 = (sw - (nt + 0) * Sc(8)) / (nt + 1);
+        float ty0 = c->tabY, tw2 = (sw - (nt + 0) * Sc(8)) / (nt + 1);
+    g_engRcN = 0;
+    {   /* 搜索引擎胶囊行 */
+        int en = 0;
+        for (int e = 0; e < g_neng; e++) if (g_eng[e].on) en++;
+        if (cfg.engOn && en > 0) {
+            float eh = (float)Sc(34), yy = ty0 - eh - (float)Sc(6);
+            float total = 0;
+            for (int e = 0; e < g_neng; e++) if (g_eng[e].on)
+                total += fminf((float)Sc(180), TextWidth(g, g_eng[e].name, g_font) + (float)Sc(52)) + (float)Sc(6);
+            float xx = (c->W - total + (float)Sc(6)) / 2.f;
+            if (xx < Sc(24)) xx = (float)Sc(24);
+            for (int e = 0; e < g_neng && g_engRcN < 24; e++) {
+                if (!g_eng[e].on) continue;
+                float bw2 = fminf((float)Sc(180), TextWidth(g, g_eng[e].name, g_font) + (float)Sc(52));
+                if (xx + bw2 > c->W - Sc(16)) break;
+                BOOL on2 = (e == g_engSel);
+                ARGB col = (ARGB)g_eng[e].color;
+                if (on2) FillRR(g, col, xx, yy, bw2, eh, eh * 0.5f);
+                else StrokeRR(g, (ARGB)((col & 0x00FFFFFFu) | 0x78000000u), 1.f, xx, yy, bw2, eh, eh * 0.5f);
+                float r = eh * 0.32f;
+                FillRR(g, col, xx + eh * 0.18f, yy + (eh - 2 * r) / 2.f, 2 * r, 2 * r, r);
+                {
+                    /* High-contrast icon tile: a crisp search glyph instead of a low-contrast first letter. */
+                    float gx = xx + eh * .5f, gy = yy + eh * .5f;
+                    GpPen *ip = MiPen(ARGBC(255,255,255,255), (float)Sc(1.8f));
+                    if (ip) { GdipDrawEllipse(g, ip, gx-Sc(5), gy-Sc(5), Sc(9), Sc(9)); GdipDrawLine(g, ip, gx+Sc(2), gy+Sc(2), gx+Sc(6), gy+Sc(6)); GdipDeletePen(ip); }
+                    DrawTextBox(g, g_eng[e].name, g_font, xx + eh * .9f, yy, bw2 - eh * 1.0f, eh, on2 ? ARGBC(255,255,255,255) : (g_dark ? ARGBC(255,245,245,248) : ARGBC(255,24,27,34)), TRUE);
+                }
+                SetRect(&g_engRc[g_engRcN++], (int)xx, (int)yy, (int)(xx + bw2), (int)(yy + eh));
+                xx += bw2 + (float)Sc(6);
+            }
+        }
+    }
         for (int t = 0; t < nt; t++) {
             float tx = sx + t * (tw2 + Sc(8));
-            c->catR[t].left = (int)tx; c->catR[t].top = (int)ty0; c->catR[t].right = (int)(tx + tw2); c->catR[t].bottom = (int)(ty0 + Sc(30));
+            c->catR[t].left = (int)tx; c->catR[t].top = (int)ty0; c->catR[t].right = (int)(tx + tw2); c->catR[t].bottom = (int)(ty0 + c->tabH);
             BOOL on = (c->cat == t);
-            FillRR(g, on ? CcAccent() : (g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(150, 255, 255, 255)), tx, ty0, tw2, Sc(30), Sc(9));
-            DrawCentered(g, t == 0 ? L"全部" : c->tagName[t - 1], g_font, tx, ty0, tw2, Sc(30), on ? ARGBC(255, 255, 255, 255) : sub);
+            FillRR(g, on ? CcAccent() : (g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(150, 255, 255, 255)), tx, ty0, tw2, c->tabH, Sc(9));
+            DrawCentered(g, t == 0 ? L"全部" : c->tagName[t - 1], g_font, tx, ty0, tw2, c->tabH, on ? ARGBC(255, 255, 255, 255) : sub);
         }
         float ax2 = sx + nt * (tw2 + Sc(8));
-        c->addR.left = (int)ax2; c->addR.top = (int)ty0; c->addR.right = (int)(ax2 + tw2); c->addR.bottom = (int)(ty0 + Sc(30));
-        FillRR(g, g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(150, 255, 255, 255), ax2, ty0, tw2, Sc(30), Sc(9));
-        DrawCentered(g, L"＋", g_font, ax2, ty0, tw2, Sc(30), sub);
+        c->addR.left = (int)ax2; c->addR.top = (int)ty0; c->addR.right = (int)(ax2 + tw2); c->addR.bottom = (int)(ty0 + c->tabH);
+        FillRR(g, g_dark ? ARGBC(70, 255, 255, 255) : ARGBC(150, 255, 255, 255), ax2, ty0, tw2, c->tabH, Sc(9));
+        DrawCentered(g, L"＋", g_font, ax2, ty0, tw2, c->tabH, sub);
+
     } else {
         for (int t = 0; t < 9; t++) ZeroMemory(&c->catR[t], sizeof(RECT));
         ZeroMemory(&c->addR, sizeof(RECT));
         if (c->cat) { c->cat = 0; LpCatFilter(c); }
     }
     /* "+" button: add apps / files / links, new folder */
-    float ax = (float)Sc(40), ay = (float)Sc(40);   /* A–Z sort button, mirrors the + button */
+    float ax = (float)c->rcSort.left, ay = (float)c->rcSort.top;   /* A–Z sort button, mirrors the + button */
     FillRR(g, c->hover == -3 ? (g_dark ? ARGBC(90, 255, 255, 255) : ARGBC(80, 0, 0, 0)) : (g_dark ? ARGBC(60, 255, 255, 255) : ARGBC(40, 0, 0, 0)), ax, ay, sh, sh, sh / 2);
     DrawCentered(g, L"A–Z", g_fontBold, ax, ay, sh, sh, tc);
-    float bx = c->W - Sc(84.f), by = (float)Sc(40);
+    { float mx = (float)c->rcBatch.left, my = (float)c->rcBatch.top;
+      float mw = (float)(c->rcBatch.right - c->rcBatch.left), mh = (float)(c->rcBatch.bottom - c->rcBatch.top);
+      FillRR(g, c->batchEdit ? CcAccent() : (g_dark ? ARGBC(60,255,255,255) : ARGBC(40,0,0,0)), mx, my, mw, mh, mh / 2);
+      DrawCentered(g, c->batchEdit ? L"完成" : L"批量编辑", g_fontBold, mx, my, mw, mh,
+                   c->batchEdit ? ARGBC(255,255,255,255) : tc);
+    }
+
+    float bx = (float)c->rcPlus.left, by = (float)c->rcPlus.top;
     FillRR(g, c->hover == -2 ? (g_dark ? ARGBC(90, 255, 255, 255) : ARGBC(80, 0, 0, 0)) : (g_dark ? ARGBC(60, 255, 255, 255) : ARGBC(40, 0, 0, 0)), bx, by, sh, sh, sh / 2);
     DrawCentered(g, L"＋", g_fontBold, bx, by, sh, sh, tc);
+    if (LpStripOn(c)) LpDrawStrip(c, g, tc, sub);
     int pages = LpPages(c), cnt = LpCount(c);
     if (!c->dragging) {
         /* cached pages: the highlight is painted first, the pre-rendered icons / labels are blitted on top */
@@ -9764,10 +12183,26 @@ static void LpDraw(LpCtx *c, HWND h) {
             }
         }
     }
+    if (c->batchEdit && c->openFold < 0) {
+        for (int k = 0; k < c->per; k++) {
+            int idx = c->page * c->per + k; if (idx >= cnt) break;
+            int ai = LpFiltered(c) ? c->vis[idx] : (c->top[idx].fold ? -1 : c->top[idx].idx);
+            if (ai < 0 || ai >= c->na) continue;
+            float xx = c->gx + (k % c->cols) * c->cw + (float)c->page * c->W - c->off;
+            float yy = c->gy + (k / c->cols) * c->ch;
+            float sz = (float)Sc(19), bx2 = xx + c->cw - sz - Sc(9), by2 = yy + Sc(7);
+            FillRR(g, c->batchSel[ai] ? CcAccent() : (g_dark ? ARGBC(210,32,33,40) : ARGBC(225,255,255,255)), bx2, by2, sz, sz, sz * .28f);
+            StrokeRR(g, c->batchSel[ai] ? CcAccent() : (g_dark ? ARGBC(210,230,230,235) : ARGBC(180,70,72,82)), 1.f, bx2, by2, sz, sz, sz * .28f);
+            if (c->batchSel[ai]) {
+                GpPen *bp = MiPen(ARGBC(255,255,255,255), (float)Sc(2.f));
+                if (bp) { GdipDrawLine(g,bp,bx2+sz*.22f,by2+sz*.52f,bx2+sz*.42f,by2+sz*.72f); GdipDrawLine(g,bp,bx2+sz*.42f,by2+sz*.72f,bx2+sz*.80f,by2+sz*.28f); GdipDeletePen(bp); }
+            }
+        }
+    }
     if (cnt == 0) DrawCentered(g, c->q[0] ? L"没有找到匹配的应用" : L"起动台是空的，点右上角“＋”添加", g_font, 0, c->H / 2.f - 20, (float)c->W, 40, sub);
     if (pages > 1) {
         float dx = c->W / 2.f - (pages - 1) * Sc(11);
-        for (int p = 0; p < pages && p < 40; p++) FillRR(g, p == c->page ? tc : sub, dx + p * Sc(22) - 4, c->H - Sc(108.f), 8, 8, 4);
+        for (int p = 0; p < pages && p < 40; p++) FillRR(g, p == c->page ? tc : sub, dx + p * Sc(22) - 4, (float)c->dotY, 8, 8, 4);
     }
     if (c->dragging) {   /* the icon follows the cursor */
         float is = c->is * 1.1f, x = c->cur.x - is / 2, y = c->cur.y - is / 2;
@@ -9874,7 +12309,111 @@ static void LpAddCustom(LpCtx *c, int kind) {
 
 static void LpLaunchApp(LpCtx *c, int ai) {
     ShellExecuteW(NULL, L"open", c->a[ai].path, NULL, NULL, SW_SHOWNORMAL);
+    LpRecentTouch(c->a[ai].path, c->a[ai].name);
     c->done = 1;
+}
+static void LpLaunchStrip(LpCtx *c, int k) {
+    WCHAR path[MAX_PATH], name[80];
+    lstrcpynW(path, c->sa[k].path, MAX_PATH);
+    lstrcpynW(name, c->sa[k].name, 80);
+    ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+    LpRecentTouch(path, name);
+    c->done = 1;
+}
+
+/* pin / unpin / forget changes the first row, so the grid below moves: rebuild, re-layout, keep the page in range */
+static void LpStripRefresh(LpCtx *c, HWND h) {
+    LpStripBuild(c);
+    LpLayout(c);
+    LpCacheFree(c);
+    int pg = LpPages(c);
+    if (c->page >= pg) c->page = pg - 1;
+    if (c->page < 0) c->page = 0;
+    c->off = c->page * (float)c->W;
+    c->hover = -1; c->shover = -1;
+    LpDraw(c, h);
+}
+
+/* tag-group menu built from the real tags (the old one always offered the three default names) */
+static int LpBatchMoveMenu(LpCtx *c, HWND h, int x, int y) {
+    int selected = 0;
+    for (int i = 0; i < c->na; i++) if (c->batchSel[i]) selected++;
+    if (!selected) return 0;
+    CmItem m[10]; int n = 0;
+    for (int t = 0; t < c->ntag && t < 8; t++) n = CmAdd(m, n, t + 1, c->tagName[t], 0);
+    n = CmAdd(m, n, 100, L"设为无分类", 0);
+    POINT p = { x, y }; ClientToScreen(h, &p);
+    c->inMenu = 1; int r = ShowMenu(m, n, p.x, p.y); c->inMenu = 0; SetForegroundWindow(h);
+    if (r >= 1 && r <= c->ntag) {
+        for (int i = 0; i < c->na; i++) if (c->batchSel[i]) LpSetCat(c, i, r);
+    } else if (r == 100) {
+        for (int i = 0; i < c->na; i++) if (c->batchSel[i]) LpSetCat(c, i, 0);
+    }
+    if (r) { ZeroMemory(c->batchSel, sizeof c->batchSel); if(c->q[0])LpFilter(c);else LpCatFilter(c); c->batchEdit = 0; c->page = 0; c->off = 0; }
+    return r;
+}
+
+static int LpTagMenu(LpCtx *c, HWND h, int x, int y) {
+    CmItem m2[10];
+    int m = 0;
+    for (int t = 0; t < c->ntag && t < 8; t++) m = CmAdd(m2, m, t + 1, c->tagName[t], 0);
+    m = CmAdd(m2, m, 100, L"自动分类（清除）", 0);
+    POINT p = { x, y };
+    ClientToScreen(h, &p);
+    c->inMenu = 1;
+    int r = ShowMenu(m2, m, p.x, p.y);
+    c->inMenu = 0;
+    SetForegroundWindow(h);
+    return r;
+}
+
+/* an app that is not in the launchpad yet (e.g. only a recent entry from the dock) joins the grid first */
+static int LpEnsureApp(LpCtx *c, const WCHAR *path, const WCHAR *name) {
+    int ai = LpFindApp(c, path, NULL);
+    if (ai >= 0) return ai;
+    if (c->nt >= LP_MAXT) return -1;
+    ai = LpAddApp(c, path, name);
+    if (ai < 0) return -1;
+    c->top[c->nt].fold = 0; c->top[c->nt].idx = ai; c->nt++;
+    LpSave(c);
+    return ai;
+}
+
+static void LpStripMenu(LpCtx *c, HWND h, int k, int x, int y) {
+    WCHAR path[MAX_PATH], name[80];
+    lstrcpynW(path, c->sa[k].path, MAX_PATH);
+    lstrcpynW(name, c->sa[k].name, 80);
+    BOOL pinned = c->spin[k] != 0;
+    CmItem it[8];
+    int n = 0;
+    n = CmAdd(it, n, 1, L"打开", 0);
+    n = CmAdd(it, n, 2, pinned ? L"取消固定" : L"固定到前面", 0);
+    n = CmAdd(it, n, 3, L"添加 / 移动到标签组…", 0);
+    n = CmAdd(it, n, 4, L"添加到 Dock 栏", 0);
+    if (!pinned) n = CmAdd(it, n, 5, L"从最近使用中移除", CM_RED);
+    n = CmAdd(it, n, 6, L"启动台设置", 0);
+    POINT p = { x, y };
+    ClientToScreen(h, &p);
+    c->inMenu = 1;
+    int r = ShowMenu(it, n, p.x, p.y);
+    c->inMenu = 0;
+    SetForegroundWindow(h);
+    if (r == 1) LpLaunchStrip(c, k);
+    else if (r == 2) { LpPinToggle(path, name); LpStripRefresh(c, h); }
+    else if (r == 3) {
+        int r2 = LpTagMenu(c, h, x, y);
+        if (r2 >= 1) {
+            int ai = LpEnsureApp(c, path, name);
+            if (ai >= 0) { LpSetCat(c, ai, r2 == 100 ? -1 : r2); if (c->cat) LpCatFilter(c); }
+            LpDraw(c, h);
+        }
+    } else if (r == 4) {
+        AddFromString(path, -1);
+        UpdateGeometry();
+        ScheduleSave();
+        Kick();
+    } else if (r == 5) { LpRecentRemove(path); LpStripRefresh(c, h); }
+    else if (r == 6) { c->done = 1; ShowSettings(31); }
 }
 
 static int LpFolderHit(LpCtx *c, int x, int y) {
@@ -9892,12 +12431,61 @@ static void LpSettle(LpCtx *c, float dx) {
     else if (dx > c->W * 0.12f && c->page > 0) c->page--;
 }
 
+
+/* ---------- 启动台内嵌剪贴板（不另开窗口） ---------- */
 static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     LpCtx *c = (LpCtx *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (!c) return DefWindowProcW(h, m, w, l);
     int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
+    POINT pp = { x, y };
     switch (m) {
+    case WM_NCCALCSIZE: if (c->small) return 0; break;   /* the layered canvas covers the whole window: client == window */
+    case WM_GETMINMAXINFO:
+        if (c->small) { MINMAXINFO *mm = (MINMAXINFO *)l; mm->ptMinTrackSize.x = Sc(560); mm->ptMinTrackSize.y = Sc(420); return 0; }
+        break;
+    case WM_NCHITTEST:
+        if (c->small && c->ready) {   /* resize grips on the panel's edges (the frame itself is invisible) */
+            RECT wr;
+            GetWindowRect(h, &wr);
+            int sx = GET_X_LPARAM(l), sy = GET_Y_LPARAM(l), e = Sc(7);
+            BOOL gl = sx - wr.left < e, gr = wr.right - sx <= e, gt = sy - wr.top < e, gb = wr.bottom - sy <= e;
+            if (gt && gl) return HTTOPLEFT;
+            if (gt && gr) return HTTOPRIGHT;
+            if (gb && gl) return HTBOTTOMLEFT;
+            if (gb && gr) return HTBOTTOMRIGHT;
+            if (gl) return HTLEFT;
+            if (gr) return HTRIGHT;
+            if (gt) return HTTOP;
+            if (gb) return HTBOTTOM;
+            return HTCLIENT;
+        }
+        break;
+    case WM_LP_CLOSE: c->done = 1; return 0;   /* launchpad close / hotkey */
+    case WM_SIZE: {
+        if (c && c->small && w != SIZE_MINIMIZED) {
+            int nw = LOWORD(l), nh = HIWORD(l);
+            if (nw >= Sc(560) && nh >= Sc(420) && (nw != c->W || nh != c->H)) {
+                c->W = nw; c->H = nh; GetWindowRect(h, &c->scr);
+                CanvasFree(&c->cv); LpCacheFree(c);
+                if (CanvasNew(&c->cv, c->W, c->H)) {
+                    LpLayout(c);
+                    int pg = LpPages(c);
+                    if (c->page >= pg) c->page = pg - 1;
+                    if (c->page < 0) c->page = 0;
+                    c->off = c->page * (float)c->W;
+                    LpDraw(c, h);
+                }
+            }
+        }
+        return 0;
+    }
     case WM_TIMER: {
+        if (c->small && c->ready && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {   /* 小启动台不抢焦点：用点击位置判断是否点在外部 */
+            POINT mp2;
+            GetCursorPos(&mp2);
+            RECT wr2;
+            if (GetWindowRect(h, &wr2) && !PtInRect(&wr2, mp2)) { c->done = 1; return 0; }
+        }
         if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { if (c->openFold >= 0) { c->openFold = -1; } else c->done = 1; return 0; }   /* Esc closes it even while the search field has focus */
         BOOL redraw = FALSE, present = FALSE;
         if (!c->ready) {   /* opening fade: only the window alpha changes, the canvas stays as painted */
@@ -9937,10 +12525,23 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_LBUTTONDOWN:
+        if (g_engRcN > 0) {
+            POINT ep = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+            for (int e = 0; e < g_engRcN; e++) if (PtInRect(&g_engRc[e], ep)) {
+                int k = 0, n2 = 0;
+                for (int j2 = 0; j2 < g_neng; j2++) if (g_eng[j2].on) { if (n2 == e) { k = j2; break; } n2++; }
+                g_engSel = k;
+                LpDraw(c, h);
+                return 0;
+            }
+        }
         SetCapture(h);
         c->down.x = c->cur.x = x; c->down.y = c->cur.y = y;
         c->dragging = 0; c->swiping = 0; c->press = -1; c->pressFold = -1;
-        if (c->openFold < 0 && y > Sc(42) && y < Sc(82) && abs(x - c->W / 2) < Sc(150)) { SetFocus(h); return 0; }   /* actual search field hit area */
+        if (c->openFold < 0 && PtInRect(&c->rcBatch, pp)) return 0;
+        if (c->openFold < 0 && PtInRect(&c->rcSearch, pp)) { SetForegroundWindow(h); SetFocus(h); return 0; }   /* actual search field hit area */
+        if (c->openFold < 0 && cfg.lpTabs) for (int t = 1; t < 1 + c->ntag; t++)
+            if (PtInRect(&c->catR[t], pp)) { c->tagDrag = t - 1; c->tagMoved = FALSE; return 0; }
         if (c->openFold >= 0) { c->pressFold = LpFolderHit(c, x, y); return 0; }
         { int cell; BOOL ctr; if (LpCellAt(c, x, y, &cell, &ctr) && c->page * c->per + cell < LpCount(c)) c->press = c->page * c->per + cell; }
         c->pressOk = 0;
@@ -9953,30 +12554,46 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_MOUSEMOVE: {
         c->cur.x = x; c->cur.y = y;
+        if (GetCapture() == h && (w & MK_LBUTTON) && c->tagDrag >= 0) {
+            POINT tp = { x, y };
+            for (int t = 1; t < 1 + c->ntag; t++) if (PtInRect(&c->catR[t], tp) && t - 1 != c->tagDrag) {
+                LpTagMove(c, c->tagDrag, t - 1); c->tagDrag = t - 1; c->tagMoved = TRUE; break;
+            }
+            if (c->tagMoved && GetTickCount() - c->lastDraw >= 16) LpDraw(c, h);
+            return 0;
+        }
         if (GetCapture() == h && (w & MK_LBUTTON) && c->openFold < 0) {
             int dx = x - c->down.x, dy = y - c->down.y;
             if (!c->dragging && !c->swiping) {
-                if (c->press >= 0 && !c->q[0] && (abs(dx) > Sc(8) || abs(dy) > Sc(8))) { c->dragging = 1; c->dragSrc = c->press; c->edgeT = 0; }
+                if (!c->batchEdit && c->press >= 0 && !c->q[0] && (abs(dx) > Sc(8) || abs(dy) > Sc(8))) { c->dragging = 1; c->dragSrc = c->press; c->edgeT = 0; }
                 else if (c->press < 0 && abs(dx) > Sc(10) && abs(dx) > abs(dy)) c->swiping = 1;
                 else if (c->press >= 0 && c->q[0] && abs(dx) > Sc(14) && abs(dx) > abs(dy)) { c->swiping = 1; c->press = -1; }
             }
             if (c->swiping) c->off = c->offStart - dx;
-            if (GetTickCount() - c->lastDraw >= 16) LpDraw(c, h);   /* at most ~60 fps: no redraw per mouse event */
+            if (GetTickCount() - c->lastDraw >= 50) LpDraw(c, h);   /* at most ~60 fps: no redraw per mouse event */
             return 0;
         }
-        int hv = -1, fh = -1;
+        int hv = -1, fh = -1, sh2 = c->openFold >= 0 ? -1 : LpStripAt(c, x, y);
         if (c->openFold >= 0) fh = LpFolderHit(c, x, y);
         else {
             int cell; BOOL ctr;
             if (LpCellAt(c, x, y, &cell, &ctr) && c->page * c->per + cell < LpCount(c)) hv = c->page * c->per + cell;
-            if (x >= c->W - Sc(84.f) && x < c->W - Sc(84.f) + Sc(44) && y >= Sc(40) && y < Sc(84)) hv = -2;
-            else if (x >= Sc(40) && x < Sc(84) && y >= Sc(40) && y < Sc(84)) hv = -3;
+            if (PtInRect(&c->rcPlus, pp)) hv = -2;
+            else if (PtInRect(&c->rcSort, pp)) hv = -3;
         }
-        if (hv != c->hover || fh != c->fhover) { c->hover = hv; c->fhover = fh; LpDraw(c, h); }
+        if (hv != c->hover || fh != c->fhover || sh2 != c->shover) {
+            c->hover = hv; c->fhover = fh; c->shover = sh2;
+            if (GetTickCount() - c->lastDraw >= 16) LpDraw(c, h);
+        }
         return 0;
     }
     case WM_LBUTTONUP: {
         if (GetCapture() == h) ReleaseCapture();
+        if (c->tagDrag >= 0) {
+            int t = c->tagDrag; BOOL moved = c->tagMoved; c->tagDrag = -1; c->tagMoved = FALSE;
+            if (!moved) { c->cat = t + 1; LpCatFilter(c); c->page = 0; c->off = 0; }
+            LpDraw(c, h); return 0;
+        }
         if (c->dragging) { c->dragging = 0; LpDrop(c, x, y); c->hover = -1; LpDraw(c, h); return 0; }
         if (c->swiping) { c->swiping = 0; LpSettle(c, (float)(x - c->down.x)); LpDraw(c, h); return 0; }
         if (abs(x - c->down.x) > Sc(8) || abs(y - c->down.y) > Sc(8)) return 0;
@@ -9997,7 +12614,12 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        if (x >= Sc(40) && x < Sc(84) && y >= Sc(40) && y < Sc(84)) {   /* A–Z */
+        if (PtInRect(&c->rcBatch, pp)) {
+            c->batchEdit = !c->batchEdit;
+            if (!c->batchEdit) ZeroMemory(c->batchSel, sizeof c->batchSel);
+            LpDraw(c, h); return 0;
+        }
+        if (PtInRect(&c->rcSort, pp)) {   /* A–Z */
             LpSortAZ(c);
             LpSave(c);
             c->page = 0;
@@ -10021,7 +12643,7 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             LpDraw(c, h);
             return 0;
         }
-        if (x >= c->W - Sc(84.f) && x < c->W - Sc(84.f) + Sc(44) && y >= Sc(40) && y < Sc(84)) {   /* + */
+        if (PtInRect(&c->rcPlus, pp)) {   /* + */
             CmItem it[5];
             int n = 0;
             n = CmAdd(it, n, 1, L"添加应用 / 文件…", 0);
@@ -10037,10 +12659,19 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             LpDraw(c, h);
             return 0;
         }
-        if (y > Sc(42) && y < Sc(82) && abs(x - c->W / 2) < Sc(150)) return 0; /* search field is a control, not blank background */
+        if (PtInRect(&c->rcSearch, pp)) return 0; /* search field is a control, not blank background */
+        {   /* first row of the small launchpad: pinned + recent apps launch on a plain click */
+            int sk = LpStripAt(c, x, y);
+            if (sk >= 0) { if (sk == LpStripAt(c, c->down.x, c->down.y)) LpLaunchStrip(c, sk); return 0; }
+        }
         int cell; BOOL ctr;
         int pages = LpPages(c);
         if (LpCellAt(c, x, y, &cell, &ctr) && c->press >= 0 && c->page * c->per + cell == c->press) {
+            if (c->batchEdit) {
+                int ai = LpFiltered(c) ? c->vis[c->press] : (c->top[c->press].fold ? -1 : c->top[c->press].idx);
+                if (ai >= 0 && ai < c->na) c->batchSel[ai] = !c->batchSel[ai];
+                LpDraw(c, h); return 0;
+            }
             if (LpFiltered(c)) {
                 int ai = c->vis[c->press];
                 if (c->pressOk != 1 || ai < 0 || ai >= c->na || lstrcmpiW(c->a[ai].path, c->pressPath) != 0) return 0;
@@ -10053,7 +12684,7 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        if (pages > 1 && y > c->H - Sc(120) && y < c->H - Sc(84)) {   /* only the dot strip, not the icons above it */
+        if (pages > 1 && y > c->dotY - Sc(12) && y < c->dotY + Sc(24)) {   /* only the dot strip, not the icons above it */
             float dx = c->W / 2.f - (pages - 1) * Sc(11);
             int p = (int)((x - dx + Sc(11)) / Sc(22));
             if (p >= 0 && p < pages) { c->page = p; LpDraw(c, h); }
@@ -10064,6 +12695,32 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_RBUTTONUP: {
+        if (c->batchEdit) {
+            int cell = -1; BOOL ctr = FALSE;
+            if (LpCellAt(c, x, y, &cell, &ctr)) {
+                int idx = c->page * c->per + cell;
+                int ai = idx < LpCount(c) ? (LpFiltered(c) ? c->vis[idx] : (c->top[idx].fold ? -1 : c->top[idx].idx)) : -1;
+                if (ai >= 0 && ai < c->na && !c->batchSel[ai]) c->batchSel[ai] = 1;
+            }
+            int r = LpBatchMoveMenu(c, h, x, y);
+            if (r) LpDraw(c, h);
+            return 0;
+        }
+        if (g_engRcN > 0) {
+            POINT rp = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+            for (int e = 0; e < g_engRcN; e++) if (PtInRect(&g_engRc[e], rp)) {
+                CmItem mi[4];
+                int n2 = 0;
+                n2 = CmAdd(mi, n2, 2001, cfg.engOn ? L"关闭搜索引擎" : L"开启搜索引擎", 0);
+                n2 = CmAdd(mi, n2, 2002, L"搜索引擎设置…", 0);
+                POINT sp3 = rp;
+                ClientToScreen(h, &sp3);
+                int cmd = ShowMenu(mi, n2, sp3.x, sp3.y);
+                if (cmd == 2001) { cfg.engOn = !cfg.engOn; SaveNow(); LpDraw(c, h); }
+                else if (cmd == 2002) { c->done = 1; ShowSettings(34); }
+                return 0;
+            }
+        }
         for (int t = 1; t < 1 + c->ntag; t++) if (x >= c->catR[t].left && x <= c->catR[t].right && y >= c->catR[t].top && y <= c->catR[t].bottom) {   /* rename / delete a tag */
             CmItem it[2];
             int n = 0;
@@ -10084,13 +12741,26 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 SetForegroundWindow(h);
                 LpTagSave(c);
             } else if (r == 2 && c->ntag > 1) {
-                for (int j = t - 1; j < c->ntag - 1; j++) lstrcpynW(c->tagName[j], c->tagName[j + 1], 32);
+                int del = t - 1;
+                for (int ai = 0; ai < c->na; ai++) {
+                    int current = LpCatOf(c, &c->a[ai]);
+                    int v = LpCatStored(&c->a[ai]);
+                    /* Every app that was visible in the deleted tab becomes explicitly unclassified,
+                       including apps that reached it through the automatic classifier. */
+                    if (current == del + 1) WritePrivateProfileStringW(L"LpCat", c->a[ai].path, L"0", LpMetaIni());
+                    else if (v > del + 1) { WCHAR cv[8]; wsprintfW(cv, L"%d", v - 1); WritePrivateProfileStringW(L"LpCat", c->a[ai].path, cv, LpMetaIni()); }
+                }
+                for (int j = del; j < c->ntag - 1; j++) lstrcpynW(c->tagName[j], c->tagName[j + 1], 32);
                 c->ntag--;
-                LpTagSave(c);
-                if (c->cat >= c->ntag + 1) c->cat = 0;
+                if (c->cat == del + 1) c->cat = 0; else if (c->cat > del + 1) c->cat--;
+                LpTagSave(c); if(c->q[0])LpFilter(c);else LpCatFilter(c);
             }
             LpDraw(c, h);
             return 0;
+        }
+        if (c->openFold < 0) {
+            int sk = LpStripAt(c, x, y);
+            if (sk >= 0) { LpStripMenu(c, h, sk, x, y); return 0; }
         }
         if (c->openFold >= 0) {
             LpFold *fo = &c->f[c->openFold];
@@ -10102,7 +12772,7 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 POINT bp = { x, y }; ClientToScreen(h, &bp);
                 c->inMenu = 1; int br = ShowMenu(bgm, bn, bp.x, bp.y); c->inMenu = 0;
                 SetForegroundWindow(h);
-                if (br == 1) { c->done = 1; ShowSettings(3); }
+                if (br == 1) { c->done = 1; ShowSettings(31); }
                 else if (br == 2) c->done = 1;
                 return 0;
             }
@@ -10112,13 +12782,15 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             n = CmAdd(it, n, 3, L"添加到 Dock 栏", 0);
             n = CmAdd(it, n, 2, L"从起动台移除", CM_RED);
             n = CmAdd(it, n, 4, L"启动台设置", 0);
+            if (c->small) n = CmAdd(it, n, 5, LpPinFind(c->a[fo->app[k]].path) >= 0 ? L"取消固定" : L"固定到前面", 0);
             POINT p = { x, y };
             ClientToScreen(h, &p);
             c->inMenu = 1;
             int r = ShowMenu(it, n, p.x, p.y);
             c->inMenu = 0;
             SetForegroundWindow(h);
-            if (r == 4) { c->done = 1; ShowSettings(3); return 0; }
+            if (r == 4) { c->done = 1; ShowSettings(31); return 0; }
+            if (r == 5) { LpPinToggle(c->a[fo->app[k]].path, c->a[fo->app[k]].name); LpStripRefresh(c, h); return 0; }
             if (r == 3) {   /* add to the dock, keep it in the launchpad folder */
                 AddFromString(c->a[fo->app[k]].path, -1);
                 UpdateGeometry();
@@ -10134,7 +12806,8 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (r == 1 && c->nt < LP_MAXT) { c->top[c->nt].fold = 0; c->top[c->nt].idx = ai; c->nt++; }
                 else if (r == 2 && c->nh < 200) lstrcpynW(c->hid[c->nh++], c->a[ai].path, MAX_PATH);
                 if (fo->n <= 1) c->openFold = -1;
-                LpFolderCleanup(c);
+                if (c->bgCache) { GdipDisposeImage(c->bgCache); c->bgCache = NULL; }
+        LpFolderCleanup(c);
                 LpSave(c);
             }
             LpDraw(c, h);
@@ -10153,7 +12826,7 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int r = ShowMenu(it, n, p.x, p.y);
                 c->inMenu = 0;
                 SetForegroundWindow(h);
-                if (r == 1) { c->done = 1; ShowSettings(3); }
+                if (r == 1) { c->done = 1; ShowSettings(31); }
                 else if (r == 2) c->done = 1;
                 return 0;
             }
@@ -10166,6 +12839,10 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LpFiltered(c)) { n = CmAdd(it, n, 1, L"打开", 0); n = CmAdd(it, n, 7, L"移动到标签组…", 0); n = CmAdd(it, n, 6, L"添加到 Dock 栏", 0); n = CmAdd(it, n, 4, L"从起动台移除", CM_RED); }
         else if (c->top[k].fold) { n = CmAdd(it, n, 1, L"打开", 0); n = CmAdd(it, n, 3, L"重命名…", 0); n = CmAdd(it, n, 5, L"解散文件夹", 0); }
         else { n = CmAdd(it, n, 1, L"打开", 0); n = CmAdd(it, n, 7, L"移动到标签组…", 0); n = CmAdd(it, n, 6, L"添加到 Dock 栏", 0); n = CmAdd(it, n, 3, L"重命名…", 0); n = CmAdd(it, n, 4, L"从起动台移除", CM_RED); }
+        if (c->small && (LpFiltered(c) || !c->top[k].fold)) {
+            int pai = LpFiltered(c) ? c->vis[k] : c->top[k].idx;
+            n = CmAdd(it, n, 9, (pai >= 0 && pai < c->na && LpPinFind(c->a[pai].path) >= 0) ? L"取消固定" : L"固定到前面", 0);
+        }
         n = CmAdd(it, n, 8, L"启动台设置", 0);
         POINT p = { x, y };
         ClientToScreen(h, &p);
@@ -10173,22 +12850,16 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int r = ShowMenu(it, n, p.x, p.y);
         c->inMenu = 0;
         SetForegroundWindow(h);
-        if (r == 8) { c->done = 1; ShowSettings(3); return 0; }
+        if (r == 8) { c->done = 1; ShowSettings(31); return 0; }
+        if (r == 9) {   /* pin to / unpin from the first row of the small launchpad */
+            int ai = LpFiltered(c) ? c->vis[k] : c->top[k].idx;
+            if (ai >= 0 && ai < c->na) { LpPinToggle(c->a[ai].path, c->a[ai].name); LpStripRefresh(c, h); }
+            return 0;
+        }
         if (r == 7) {   /* move to a tag group */
             int ai = LpFiltered(c) ? c->vis[k] : c->top[k].idx;
-            CmItem m2[4];
-            int m = 0;
-            m = CmAdd(m2, m, 1, L"办公", 0);
-            m = CmAdd(m2, m, 2, L"系统", 0);
-            m = CmAdd(m2, m, 3, L"工具", 0);
-            m = CmAdd(m2, m, 4, L"自动分类（清除）", 0);
-            POINT p2 = { x, y };
-            ClientToScreen(h, &p2);
-            c->inMenu = 1;
-            int r2 = ShowMenu(m2, m, p2.x, p2.y);
-            c->inMenu = 0;
-            SetForegroundWindow(h);
-            if (r2 >= 1 && r2 <= 4) { LpSetCat(c, ai, r2 == 4 ? -1 : r2); if (c->cat) LpCatFilter(c); }
+            int r2 = LpTagMenu(c, h, x, y);
+            if (r2 >= 1 && ai >= 0 && ai < c->na) { LpSetCat(c, ai, r2 == 100 ? -1 : r2); if (c->cat) LpCatFilter(c); }
             LpDraw(c, h);
             return 0;
         }
@@ -10235,8 +12906,42 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_ESCAPE) { if (c->openFold >= 0) { c->openFold = -1; LpDraw(c, h); } else c->done = 1; }
         else if (w == VK_LEFT && c->page > 0) c->page--;
         else if (w == VK_RIGHT && c->page + 1 < LpPages(c)) c->page++;
-        else if (w == VK_RETURN && c->q[0] && c->nv > 0) LpLaunchApp(c, c->vis[0]);
+        else if (w == VK_RETURN) {
+            if (c->q[0] && c->nv > 0) LpLaunchApp(c, c->vis[0]);
+            else if (c->q[0]) SrchEngQueueG(c->q, g_engSel);
+        }
         return 0;
+    case WM_IME_STARTCOMPOSITION: {   /* 输入法候选/组合窗放到搜索框内，而不是屏幕左上角 */
+        HIMC imc = ImmGetContext(h);
+        if (imc) {
+            COMPOSITIONFORM cf;
+            ZeroMemory(&cf, sizeof cf);
+            cf.dwStyle = CFS_POINT;
+            cf.ptCurrentPos.x = c->rcSearch.left + Sc(16);
+            cf.ptCurrentPos.y = c->rcSearch.bottom - Sc(8);
+            ImmSetCompositionWindow(imc, &cf);
+            ImmReleaseContext(h, imc);
+        }
+        return 0;
+    }
+    case WM_IME_COMPOSITION: {
+        if (l & GCS_RESULTSTR) {
+            HIMC imc = ImmGetContext(h);
+            if (imc) {
+                WCHAR buf[128];
+                LONG n = ImmGetCompositionStringW(imc, GCS_RESULTSTR, buf, sizeof(buf) - sizeof(WCHAR));
+                ImmReleaseContext(h, imc);
+                if (n > 0) {
+                    buf[n / (LONG)sizeof(WCHAR)] = 0;
+                    int len = lstrlenW(c->q);
+                    for (int k = 0; buf[k] && len < 45; k++) c->q[len++] = buf[k];
+                    c->q[len] = 0;
+                    LpDraw(c, h);
+                }
+            }
+        }
+        return 0;
+    }
     case WM_CHAR: {
         int n = lstrlenW(c->q);
         if (w == 8) { if (n > 0) c->q[n - 1] = 0; }
@@ -10248,13 +12953,18 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && c->ready && !c->inMenu) c->done = 1; return 0;
-    case WM_SETCURSOR: SetCursor(LoadCursor(NULL, IDC_ARROW)); return TRUE;
+    case WM_SETCURSOR:
+        if (c->small && LOWORD(l) != HTCLIENT && LOWORD(l) != HTNOWHERE) return DefWindowProcW(h, m, w, l);   /* resize cursors on the edges */
+        SetCursor(LoadCursor(NULL, IDC_ARROW));
+        return TRUE;
     }
     return DefWindowProcW(h, m, w, l);
 }
 
 static void ShowLaunchpad(void) {
-    LogEvent(L"launchpad-open", 0);
+    HWND fgBeforeLaunchpad = GetForegroundWindow();
+    if (fgBeforeLaunchpad && fgBeforeLaunchpad != g_hwnd && fgBeforeLaunchpad != g_sb && fgBeforeLaunchpad != g_hset)
+        LogEvent(L"launchpad-open", 0);
     static HWND busy;
     if (busy) { SetForegroundWindow(busy); return; }
     static BOOL reg;
@@ -10274,15 +12984,30 @@ static void ShowLaunchpad(void) {
     if (!c->a || !c->f || !c->top || !c->hid) goto cleanup;
     LpLoad(c);
     LpTagLoad(c);
+    c->small = cfg.lpSmall != 0;
     c->scr = g_mi.rcMonitor;
     c->W = c->scr.right - c->scr.left; c->H = c->scr.bottom - c->scr.top;
-    c->hover = -1; c->openFold = -1; c->fhover = -1; c->press = -1;
+    c->mon = c->scr;
+    if (c->small) {
+        int sw = cfg.lpW >= 560 ? Sc(cfg.lpW) : Sc(920), sh = cfg.lpH >= 420 ? Sc(cfg.lpH) : Sc(660);
+        if (sw < Sc(560)) sw = Sc(560);
+        if (sh < Sc(420)) sh = Sc(420);
+        if (sw > c->W - Sc(32)) sw = c->W - Sc(32);
+        if (sh > c->H - Sc(32)) sh = c->H - Sc(32);
+        c->scr.left += (c->W - sw) / 2; c->scr.top += (c->H - sh) / 2;
+        c->scr.right = c->scr.left + sw; c->scr.bottom = c->scr.top + sh;
+        c->W = sw; c->H = sh;
+    }
+    c->hover = -1; c->openFold = -1; c->fhover = -1; c->press = -1; c->shover = -1; c->tagDrag = -1; c->tagMoved = FALSE;
+    LpStripBuild(c);
     LpLayout(c);
     if (CanvasNew(&c->cv, c->W, c->H)) {
-        HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_LP, L"", WS_POPUP, c->scr.left, c->scr.top, c->W, c->H, NULL, NULL, g_inst, NULL);
+        DWORD lpStyle = WS_POPUP | (c->small ? WS_THICKFRAME : 0);
+        HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_LP, L"", lpStyle, c->scr.left, c->scr.top, c->W, c->H, NULL, NULL, g_inst, NULL);
         busy = h;
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)c);
-        if (cfg.lpFrost) { RECT fr = c->scr; FrostSnapGrab(&c->frost, &fr); }   /* self-drawn blur, captured once before the window shows */
+        if (c->small) SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);   /* re-run WM_NCCALCSIZE: no invisible frame offset */
+        if (cfg.lpFrost && !EcoActive()) { RECT fr = c->small ? c->mon : c->scr; FrostSnapGrab(&c->frost, &fr); }   /* self-drawn blur, captured once before the window shows (small: the whole monitor, cropped while drawing) */
         c->t0 = GetTickCount();
         /* no child EDIT: a child control on an UpdateLayeredWindow is invisible and unreliable;
            the launchpad takes the keyboard itself and WM_CHAR builds the search query. */
@@ -10307,10 +13032,14 @@ static void ShowLaunchpad(void) {
         while (!c->done && GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         LpFolderCleanup(c);
         LpSave(c);
+        if (c->small && c->W >= Sc(560)) {   /* remember the size the user dragged the panel to */
+            int lw = MulDiv(c->W, 96, g_dpi), lh = MulDiv(c->H, 96, g_dpi);
+            if (lw != cfg.lpW || lh != cfg.lpH) { cfg.lpW = lw; cfg.lpH = lh; ScheduleSave(); }
+        }
         gMenuOpen = FALSE;
         gLpOpen = FALSE;
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-        if (g_lpEdit) { DestroyWindow(g_lpEdit); g_lpEdit = NULL; }
+            if (g_lpEdit) { DestroyWindow(g_lpEdit); g_lpEdit = NULL; }
         if (c->bk) DestroyWindow(c->bk);
         FrostSnapFree(&c->frost);
         DestroyWindow(h);
@@ -10323,6 +13052,7 @@ static void ShowLaunchpad(void) {
 cleanup:
     LpCacheFree(c);
     for (int i = 0; c->a && i < c->na; i++) if (c->a[i].icon) GdipDisposeImage(c->a[i].icon);
+    for (int i = 0; i < c->sn; i++) if (c->sa[i].icon) GdipDisposeImage(c->sa[i].icon);
     if (c->a) HeapFree(GetProcessHeap(), 0, c->a);
     if (c->f) HeapFree(GetProcessHeap(), 0, c->f);
     if (c->top) HeapFree(GetProcessHeap(), 0, c->top);
@@ -10400,67 +13130,12 @@ static int GuardMain(DWORD mainPid) {
 
 /* ======================= add helpers ======================= */
 enum {
-    IDM_OPEN = 100, IDM_QUITAPP, IDM_SHOWFOLDER, IDM_WEBAPP, IDM_RENAME, IDM_REMOVE, IDM_ADDSEP_AFTER, IDM_SETTINGS, IDM_EXIT,
+    IDM_OPEN = 100, IDM_QUITAPP, IDM_SHOWFOLDER, IDM_WEBAPP, IDM_RENAME, IDM_REMOVE, IDM_ADDSEP_AFTER, IDM_SETTINGS, IDM_EXIT, IDM_LPSETTINGS,
     IDM_AUTOSTART, IDM_ZOOM, IDM_ADDURL, IDM_ADDFILE, IDM_ADDFOLDER, IDM_ADDSEP_END, IDM_DELSEP, IDM_PIN, IDM_ICON_FILE,
     IDM_ICON_URL, IDM_ICON_RESET, IDM_UNGROUP, IDM_EMPTYBIN, IDM_ADDGROUP, IDM_ADDTRASH, IDM_NEWINST, IDM_LOCK, IDM_HIDE,
     IDM_SETICON, IDM_NEWSC, IDM_FOLDERFAN, IDM_NOTES, IDM_OPENFOLDER, IDM_NOTEOFF, IDM_ADDTEMPGRP, IDM_CLEARTEMP, IDM_LAUNCHPAD, IDM_GROUPWIDE, IDM_CLOSEAPP, IDM_COPYFILE, IDM_CLOSEWIN,
-    IDM_TASKMGR, IDM_MULTIMODE, IDM_TRAYREMOVE
+    IDM_TASKMGR, IDM_MULTIMODE, IDM_WEBBROWSER
 };
-
-typedef struct { HMENU menu; HWND windows[128]; int count; } TrayPicker;
-
-static BOOL CALLBACK TrayPickerProc(HWND h, LPARAM lp) {
-    TrayPicker *p = (TrayPicker *)lp;
-    if (p->count >= 128 || !IsAppWindow(h)) return TRUE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    if (pid == GetCurrentProcessId()) return TRUE;
-    WCHAR exe[MAX_PATH], title[256], label[400];
-    if (!ExeOfWindow(h, exe) || TrayAppIndex(exe) >= 0) return TRUE;
-    TrayWindowTitle(h, title);
-    _snwprintf(label, 399, L"%s  [%s]", title, PathFindFileNameW(exe));
-    label[399] = 0;
-    if (AppendMenuW(p->menu, MF_STRING, p->count + 1, label)) p->windows[p->count++] = h;
-    return TRUE;
-}
-
-static void AddTrayApp(HWND parent) {
-    if (g_ntrayApps >= MAXTRAYAPPS) {
-        MessageBoxW(parent, L"最多选择 16 个托盘常驻应用。", L"托盘应用常驻", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    TrayPicker picker;
-    ZeroMemory(&picker, sizeof picker);
-    picker.menu = CreatePopupMenu();
-    if (!picker.menu) return;
-    EnumWindows(TrayPickerProc, (LPARAM)&picker);
-    POINT pt;
-    GetCursorPos(&pt);
-    int choice = 0;
-    if (picker.count) choice = TrackPopupMenu(picker.menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, parent, NULL);
-    else MessageBoxW(parent, L"请先打开要添加的应用主窗口，再进行选择。", L"托盘应用常驻", MB_OK | MB_ICONINFORMATION);
-    DestroyMenu(picker.menu);
-    if (choice < 1 || choice > picker.count) return;
-    HWND h = picker.windows[choice - 1];
-    TrayApp a;
-    ZeroMemory(&a, sizeof a);
-    if (!IsAppWindow(h) || !ExeOfWindow(h, a.exe) || TrayAppIndex(a.exe) >= 0) return;
-    GetClassNameW(h, a.cls, 128);
-    TrayWindowTitle(h, a.title);
-    if (!a.cls[0] || !a.title[0]) return;
-    GetWindowThreadProcessId(h, &a.pid);
-    a.process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, a.pid);
-    if (!a.process) {
-        MessageBoxW(parent, L"无法跟踪该应用进程，请确认 Dock 与应用的运行权限一致。", L"托盘应用常驻", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    a.hwnd = h;
-    FileDescr(a.exe, a.name, 128);
-    if (!a.name[0]) lstrcpynW(a.name, PathFindFileNameW(a.exe), 128);
-    CleanName(a.name);
-    g_trayApps[g_ntrayApps++] = a;
-    ScheduleSave();
-}
 
 static int CacheFor(int z) { return z <= 96 ? 96 : z <= 128 ? 128 : z <= 192 ? 192 : 256; }
 
@@ -10525,6 +13200,7 @@ static void DoAddSep(int idx) {
    press puts it away again. Summoning sets a short grace period so auto-hide cannot pull it straight
    back in while the pointer is still on its way to the dock. */
 static void ToggleHide(void) {
+    if (cfg.sbOnly && cfg.statusBar) { if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE); return; }
     static DWORD last;
     DWORD now = GetTickCount();
     if (now - last < 300) return;   /* a key repeat or a second hook path must not make it flicker */
@@ -10537,14 +13213,14 @@ static void ToggleHide(void) {
         gFsPeek = TRUE;          /* FsWatch must not slide it away again while it is being used */
         gFsNear = GetTickCount();
         gFsEdgeTick = 0;
-        if (gFsHidden) { gFsHidden = FALSE; ShowWindow(g_hwnd, SW_SHOWNA); }
+        if (gFsHidden) { gFsHidden = FALSE; if (!cfg.sbOnly || !cfg.statusBar) ShowWindow(g_hwnd, SW_SHOWNA); }
         gSummonTick = GetTickCount();
         gLastNear = gSummonTick;
         if (cfg.mode != 0) SetTimer(g_hwnd, T_HIDE, 120, NULL);
         UpdateGeometry();
-        ShowWindow(g_hwnd, SW_SHOWNA);
+        if (!cfg.sbOnly || !cfg.statusBar) ShowWindow(g_hwnd, SW_SHOWNA);
         SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (cfg.bgMode == 2) UpdateFrost();
+        if (cfg.bgMode == 2 && !EcoActive()) UpdateFrost();
     } else {
         gForceHide = TRUE;
         gFsPeek = FALSE;
@@ -10567,12 +13243,7 @@ static void HandleCmd(int id) {
     int i = g_menuItem;
     switch (id) {
     case IDM_OPEN: LaunchItem(i, FALSE); break;
-    case IDM_TRAYREMOVE:
-        if (i >= 0 && i < nItems && items[i].type == T_TRAY) {
-            RemoveTrayApp(TrayAppIndex(items[i].path));
-            ScanRunning(); UpdateGeometry(); Kick();
-        }
-        break;
+    case IDM_WEBBROWSER: if (i >= 0 && i < nItems && items[i].type == T_URL) ShowWebBrowserDialog(g_hwnd, i); break;
     case IDM_NEWINST: LaunchItem(i, TRUE); break;
     case IDM_CLOSEWIN: if (i >= 0 && items[i].hwnd) PostMessageW(items[i].hwnd, WM_CLOSE, 0, 0); break;
     case IDM_COPYFILE:
@@ -10634,7 +13305,9 @@ static void HandleCmd(int id) {
         break;
     case IDM_TASKMGR: ShellExecuteW(NULL, L"open", L"taskmgr.exe", NULL, NULL, SW_SHOWNORMAL); break;
     case IDM_MULTIMODE: cfg.multiMode = !cfg.multiMode; ApplySettings(); ScheduleSave(); break;
-    case IDM_SETTINGS: if (i >= 0 && i < nItems && items[i].type == T_FILE && !lstrcmpW(items[i].path, L"mdock:launchpad")) ShowSettings(4); else ShowSettings(0); break;
+    case IDM_SETTINGS: ShowSettings(0); break;
+    case IDM_LPSETTINGS: ShowSettings(31); break;
+    case 9: cfg.lpSmall = !cfg.lpSmall; ScheduleSave(); Kick(); break;   /* 大小启动台切换 */
     case IDM_NOTES: cfg.notes = !cfg.notes; ApplySettings(); break;
     case IDM_NOTEOFF: cfg.notes = 0; ApplySettings(); break;
     case IDM_AUTOSTART: SetAutostart(!GetAutostart()); break;
@@ -10651,10 +13324,6 @@ static void ShowMenuAt(int item, BOOL fromTray) {
         Item *it = &items[item];
         if (it->type == T_SEP) {
             if (!it->temp) { n = CmAdd(m, n, IDM_DELSEP, L"删除分割线", 0); n = CmAdd(m, n, 0, L"", CM_SEP); }
-        } else if (it->type == T_TRAY) {
-            n = CmAdd(m, n, IDM_OPEN, L"显示 / 最小化绑定的主窗口", 0);
-            n = CmAdd(m, n, IDM_TRAYREMOVE, L"从托盘常驻名单移除", 0);
-            n = CmAdd(m, n, 0, L"", CM_SEP);
         } else if (it->type == T_WIN) {
             n = CmAdd(m, n, IDM_OPEN, L"显示 / 最小化此窗口", 0);
             n = CmAdd(m, n, IDM_CLOSEWIN, L"关闭此窗口", CM_RED);
@@ -10680,7 +13349,8 @@ static void ShowMenuAt(int item, BOOL fromTray) {
             n = CmAdd(m, n, 0, L"", CM_SEP);
         } else if (it->type == T_FILE && !lstrcmpW(it->path, L"mdock:launchpad")) {
             n = CmAdd(m, n, IDM_OPEN, L"打开启动台", 0);
-            n = CmAdd(m, n, IDM_SETTINGS, L"启动台设置…", 0);
+            n = CmAdd(m, n, 9, cfg.lpSmall ? L"切换为大启动台" : L"切换为小启动台", 0);
+            n = CmAdd(m, n, IDM_LPSETTINGS, L"启动台设置…", 0);
             n = CmAdd(m, n, 0, L"", CM_SEP);
         } else {
             n = CmAdd(m, n, IDM_OPEN, it->running && it->type == T_FILE ? L"显示 / 最小化" : L"打开", 0);
@@ -10688,7 +13358,10 @@ static void ShowMenuAt(int item, BOOL fromTray) {
             if (it->running && it->target[0]) n = CmAdd(m, n, IDM_QUITAPP, L"关闭（退出此应用）", 0);
             if (!it->temp && (it->type == T_FILE || it->type == T_FOLDER) && wcsncmp(it->path, L"mdock:", 6) != 0 && wcsncmp(it->path, L"shell:", 6) != 0 && !(it->path[0] == L'{'))
                 if (cfg.cmCopy) n = CmAdd(m, n, IDM_COPYFILE, L"复制（复制源文件，可粘贴到其他位置）", 0);
-            if (it->type == T_URL) n = CmAdd(m, n, IDM_WEBAPP, L"以应用窗口打开", it->appmode ? CM_CHECK : 0);
+            if (it->type == T_URL) {
+                n = CmAdd(m, n, IDM_WEBAPP, L"以应用窗口打开", it->appmode ? CM_CHECK : 0);
+                n = CmAdd(m, n, IDM_WEBBROWSER, L"选择打开的浏览器…", 0);
+            }
             if (it->temp) n = CmAdd(m, n, IDM_PIN, L"固定到 Dock", 0);
             else {
                 n = CmAdd(m, n, 0, L"", CM_SEP);
@@ -10719,18 +13392,19 @@ static void ShowMenuAt(int item, BOOL fromTray) {
 }
 
 /* ======================= settings window: custom drawn, double buffered ======================= */
-enum { R_HDR, R_TOGGLE, R_SLIDER, R_COMBO, R_BTN, R_BTN2, R_COLOR, R_TEXT, R_ITEM, R_STAT, R_LINK };
+enum { R_HDR, R_TOGGLE, R_SLIDER, R_COMBO, R_BTN, R_BTN2, R_ENGROW, R_COLOR, R_TEXT, R_ITEM, R_STAT, R_LINK };
 enum {
     A_NONE = 0, A_AUTOSTART = 1, A_SYS0 = 10 /* .. 15 */, A_ADDURL = 20, A_ADDFILE, A_ADDFOLDER, A_NEWSC, A_NEWGROUP, A_ADDSEP,
     A_EXP0, A_EXP1, A_EXP2, A_IMPORT, A_RESET, A_OPENDIR, A_LOWMODE, A_RECMODE, A_PICKDIR, A_AUTOMATCH, A_LOCCHANGE, A_LOCRESET,
     A_STYLEEXP, A_STYLEIMP, A_OPENNOTE, A_NEWTEMP, A_LPRESET, A_CHECKUPD, A_OPENREPO, A_OPENUPD, A_HIGHMODE, A_ALLWIDGETON, A_ALLWIDGETOFF, A_RESETALL,
-    A_HKEDIT, A_GAMEADD, A_PICKDARKDIR, A_DARKMATCH, A_LOGEXPORT = 60, A_LOGCLEAR = 61, A_TRAYADD = 62, A_DOWNUPD = 63, A_APPLYUPD = 64,
-    A_ITEM = 1000, A_DARKITEM = 1300, A_PEXP = 2000, A_PIMP = 2100, A_TRAYREMOVE = 2300
+    A_HKEDIT, A_GAMEADD, A_PICKDARKDIR, A_DARKMATCH, A_LPHKEDIT, A_LPRECCLR, A_LOGEXPORT = 60, A_LOGCLEAR = 61, A_TASKBARSET = 62, A_DISPSET = 63, A_ENG1 = 64, A_ENG2 = 65, A_ENGADD = 66, A_ENGCOLOR = 3000, A_ENGUP = 4000, A_ENGDN = 4100, A_ENGREN = 4200, A_ENGDEL = 4300, A_ITEM = 1000, A_DARKITEM = 1300, A_PEXP = 2000, A_PIMP = 2100
 };
+#define A_PRESET 2200
 typedef struct {
-    int type, page, act, act2, mn, mx, nopts, depVal, depNeg, perf;
+    int type, page, act, act2, act3, act4, act5, mn, mx, nopts, depVal, depNeg, perf;
+    const WCHAR *label3, *label4, *label5;
     const WCHAR *label, *label2, *suffix;
-    int *v, *dep;
+    int *v, *v2, *dep;
     const WCHAR **opts;
     float y, h;
     WCHAR dyn[200];
@@ -10738,29 +13412,39 @@ typedef struct {
 typedef struct { int row, page; } Vis;
 
 static Row g_row[620];
+static float g_togA[620], g_rowHA[620];   /* eased switch position / hover amount of each row (-1: not seen yet) */
 static Vis g_vis[620];
-static int g_nrow, g_nvis, g_page, g_sbHot = -1, g_rowHot = -1, g_rowDrag = -1, g_scroll;
+static int g_nrow, g_nvis, g_page, g_sbHot = -1, g_rowHot = -1, g_rowDrag = -1, g_scroll, g_hotPart;
 static HBITMAP g_sbmp, g_sold;
 static HDC g_sdc;
+static BYTE *g_sbits;   /* pixel memory of the back buffer when it is a 32-bit DIB (Mica) */
+static BOOL g_sbmpMica, g_micaPaint, g_micaApplied, g_uiHC;
 static int g_sw, g_sh;
 static GpStringFormat *g_fmtW;
 static HWND g_search;
 static WCHAR g_q[64];
 static BOOL g_searching;
+static BOOL g_searchFocus;   /* 自绘搜索框是否获得焦点 */
 static RECT g_backRc;
-static BOOL HasTabs(void) { return (g_page == 1 || g_page == 21 || g_page == 4 || g_page == 30) && !g_searching; }
+static BOOL HasTabs(void) { return (g_page == 1 || g_page == 21 || g_page == 4 || g_page == 30 || g_page == 3 || g_page == 31 || g_page == 32) && !g_searching; }
 
-#define SBW 208
+#define SBW 232           /* expanded sidebar width (96-dpi px) */
+#define SBW_COMPACT 68    /* icon-only sidebar width (96-dpi px) */
+static BOOL g_sidebarCollapsed;
+static float g_sidebarAnimW = -1.f;
+static int SidebarWidth(void) { return (int)(g_sidebarAnimW >= 0.f ? g_sidebarAnimW + 0.5f : Sc(g_sidebarCollapsed ? SBW_COMPACT : SBW)); }
+#define UI_PAD 36         /* content margin left / right of the cards */
 #define NPAGE 10
 #define NENT 8
 #define P_ABOUT 8
 static const WCHAR *g_pageName[NPAGE] = { L"通用", L"个性化", L"位置与显示", L"交互动效", L"状态栏与小组件", L"图标自定义", L"性能", L"配置与备份", L"关于", L"右键菜单配置" };
 static const int g_ent[NENT] = { 0, 1, 3, 5, 4, 9, 6, 8 };   /* sidebar order */
 #define SUBBASE 20
-#define NSUB 11
+#define NSUB 15
 static const struct { int page, parent; const WCHAR *name; } g_sub[NSUB] = {
     { 20, 1, L"背景与渐变" }, { 21, 1, L"图标个性化" }, { 22, 3, L"弧形展开" }, { 23, 3, L"应用组" }, { 24, 4, L"时间与日期样式" },
-    { 25, 1, L"倒影设置" }, { 27, 5, L"批量设置图标" }, { 28, 5, L"系统图标" }, { 26, 4, L"速记" }, { 29, 2, L"显示模式" }, { 30, 4, L"状态栏设置" } };
+    { 25, 1, L"倒影设置" }, { 27, 5, L"批量设置图标" }, { 28, 5, L"系统图标" }, { 26, 4, L"速记" }, { 29, 2, L"显示模式" }, { 30, 4, L"状态栏设置" },
+    { 31, 3, L"启动台" }, { 32, 3, L"其他交互" }, { 34, 3, L"启用的搜索引擎" }, { 35, 3, L"搜索引擎浏览器" } };
 static int ParentOf(int p) { if (p < SUBBASE) return p; for (int i = 0; i < NSUB; i++) if (g_sub[i].page == p) return g_sub[i].parent; return p; }
 static const WCHAR *SubName(int p) { for (int i = 0; i < NSUB; i++) if (g_sub[i].page == p) return g_sub[i].name; return L""; }
 
@@ -10782,7 +13466,7 @@ static const WCHAR *o_multi[2] = { L"合并显示（悬停预览窗口）", L"�
 static const WCHAR *o_wside[2] = { L"Dock 右侧（默认）", L"Dock 左侧" };
 static const WCHAR *o_worder[2] = { L"时间与日期在前，通知在后", L"通知在前，时间与日期在后" };
 static const WCHAR *o_browser[5] = { L"自动（Edge 优先）", L"Microsoft Edge", L"Google Chrome", L"Mozilla Firefox", L"系统默认浏览器（不使用应用窗口）" };
-static const WCHAR *o_minstyle[2] = { L"压缩飞入（类似 macOS 神奇效果）", L"图标飞入（类 iOS，非线性）" };
+static const WCHAR *o_minstyle[2] = { L"压缩飞入（等比缩放到 Dock 图标）", L"快照神奇效果（macOS 风格，推荐）" };
 static const WCHAR *o_corder[2] = { L"时间在上，日期在下", L"日期在上，时间在下" };
 static const WCHAR *o_dfmt[3] = { L"2026年10月22日", L"2026/10/22", L"2026-10-22" };
 static const WCHAR *o_reflmode[2] = { L"倒影在 Dock 栏外（下方）", L"倒影在 Dock 栏内（不超出栏）" };
@@ -10790,10 +13474,11 @@ static const WCHAR *o_reflgrad[3] = { L"平滑淡出", L"线性渐变", L"均匀
 static const WCHAR *o_darkmode[3] = { L"关闭", L"跟随系统深色模式", L"按时间段" };
 static const WCHAR *o_taskhide[3] = { L"关闭隐藏（正常显示任务栏）", L"自动隐藏（鼠标滑过仍显示）", L"永久隐藏（鼠标滑过不显示）" };
 static const WCHAR *o_clock[3] = { L"时间 + 日期（上下分栏）", L"仅显示时间", L"仅显示日期" };
-static const WCHAR *o_cut[2] = { L"复制", L"剪切（移动）" };
 static const WCHAR *o_gpos[2] = { L"Dock 上方", L"屏幕中央" };
 static WCHAR o_monN[8][24];
 static const WCHAR *o_mon[8];
+static WCHAR o_sbMonN[9][28];
+static const WCHAR *o_sbMon[9];
 static int g_nmonOpt;
 
 /* ---- row builders ---- */
@@ -10804,19 +13489,25 @@ static Row *NewRow(int page, int type, const WCHAR *label, int h96) {
     return r;
 }
 static Row *LastRow(void) { return &g_row[g_nrow - 1]; }
-static void RHdr(int p, const WCHAR *t) { NewRow(p, R_HDR, t, 40); }
-static void RTog(int p, const WCHAR *t, int *v, const WCHAR *note) { Row *r = NewRow(p, R_TOGGLE, t, note ? 58 : 48); r->v = v; r->label2 = note; }
-static void RTogA(int p, const WCHAR *t, int act, const WCHAR *note) { Row *r = NewRow(p, R_TOGGLE, t, note ? 58 : 48); r->act = act; r->label2 = note; }
-static void RSl(int p, const WCHAR *t, int *v, int mn, int mx, const WCHAR *suf) { Row *r = NewRow(p, R_SLIDER, t, 50); r->v = v; r->mn = mn; r->mx = mx; r->suffix = suf; }
-static void RCmb(int p, const WCHAR *t, int *v, const WCHAR **o, int n) { Row *r = NewRow(p, R_COMBO, t, 52); r->v = v; r->opts = o; r->nopts = n; }
-static void RBtn(int p, const WCHAR *t, int act) { Row *r = NewRow(p, R_BTN, t, 48); r->act = act; }
-static void RBtn2(int p, const WCHAR *t1, int a1, const WCHAR *t2, int a2) { Row *r = NewRow(p, R_BTN2, t1, 52); r->act = a1; r->label2 = t2; r->act2 = a2; }
-static void RCol(int p, const WCHAR *t, int *v) { Row *r = NewRow(p, R_COLOR, t, 50); r->v = v; }
+static void RHdr(int p, const WCHAR *t) { NewRow(p, R_HDR, t, 44); }
+static void RTog(int p, const WCHAR *t, int *v, const WCHAR *note) { Row *r = NewRow(p, R_TOGGLE, t, note ? 64 : 52); r->v = v; r->label2 = note; }
+static void RTogA(int p, const WCHAR *t, int act, const WCHAR *note) { Row *r = NewRow(p, R_TOGGLE, t, note ? 64 : 52); r->act = act; r->label2 = note; }
+static void RSl(int p, const WCHAR *t, int *v, int mn, int mx, const WCHAR *suf) { Row *r = NewRow(p, R_SLIDER, t, 54); r->v = v; r->mn = mn; r->mx = mx; r->suffix = suf; }
+static void RCmb(int p, const WCHAR *t, int *v, const WCHAR **o, int n) { Row *r = NewRow(p, R_COMBO, t, 56); r->v = v; r->opts = o; r->nopts = n; }
+static void RBtn(int p, const WCHAR *t, int act) { Row *r = NewRow(p, R_BTN, t, 52); r->act = act; }
+/* 一个引擎一行：名称 + 网址 | 开关 | [上移|下移] 分段按钮 + 颜色 / 重命名 / 删除 三个独立图标按钮 */
+static void REngRow(int p, int e) {
+    Row *r = NewRow(p, R_ENGROW, g_eng[e].name, 64);
+    r->v = (int *)&g_eng[e].color; r->v2 = &g_eng[e].on; r->label2 = g_eng[e].url; r->mn = e;
+    r->act = A_ENGUP + e; r->act2 = A_ENGDN + e; r->act3 = A_ENGCOLOR + e; r->act4 = A_ENGREN + e; r->act5 = A_ENGDEL + e;
+}
+static void RBtn2(int p, const WCHAR *t1, int a1, const WCHAR *t2, int a2) { Row *r = NewRow(p, R_BTN2, t1, 56); r->act = a1; r->label2 = t2; r->act2 = a2; }
+static void RCol(int p, const WCHAR *t, int *v) { Row *r = NewRow(p, R_COLOR, t, 54); r->v = v; }
 static void RTxt(int p, const WCHAR *t, int h96) { NewRow(p, R_TEXT, t, h96); }
-static void RLink(int p, const WCHAR *t, int target, const WCHAR *note) { Row *r = NewRow(p, R_LINK, t, note ? 58 : 48); r->mn = target; r->label2 = note; }
+static void RLink(int p, const WCHAR *t, int target, const WCHAR *note) { Row *r = NewRow(p, R_LINK, t, note ? 64 : 52); r->mn = target; r->label2 = note; }
 static void Dep(int *d, int val, int neg) { Row *r = LastRow(); r->dep = d; r->depVal = val; r->depNeg = neg; }
 static void Perf(int lv) { LastRow()->perf = lv; }
-static void PageFooter(int p) { RHdr(p, L"本页设置"); RBtn2(p, L"导出本页设置…", A_PEXP + p, L"导入本页设置…", A_PIMP + p); }
+static void PageFooter(int p) { RHdr(p, L"本页设置"); RBtn2(p, L"导出本页设置…", A_PEXP + p, L"导入本页设置…", A_PIMP + p); RBtn(p, L"恢复本页默认设置", A_PRESET + p); }
 
 static BOOL GetSpecial(int act) {
     if (act == A_AUTOSTART) return GetAutostart();
@@ -10919,10 +13610,21 @@ static BOOL ApplyDarkIconFile(int i, const WCHAR *file) {
 
 /* ---- build all rows (the information architecture lives here) ---- */
 static void BuildRows(void) {
+    for (int i = 0; i < 620; i++) { g_togA[i] = -1.f; g_rowHA[i] = 0.f; }   /* new rows start in their final state: no animation on page switch */
     g_nrow = 0;
     GetMon();
-    g_nmonOpt = g_nmon < 1 ? 1 : g_nmon;
+    g_nmonOpt = g_nmon < 1 ? 1 : (g_nmon > 8 ? 8 : g_nmon);
+    /* Older builds encoded “all displays” as monitor == monitor-count. Migrate that value to
+       the dedicated switch and keep the selector limited to real displays. */
+    if (cfg.monitor >= g_nmon && g_nmon > 1) { cfg.mirrorAll = 1; cfg.monitor = 0; }
+    if (cfg.monitor < 0 || cfg.monitor >= g_nmonOpt) cfg.monitor = 0;
+    if (cfg.sbMonitor < 0 || cfg.sbMonitor > g_nmonOpt) cfg.sbMonitor = 0;   /* display count changed */
     for (int i = 0; i < g_nmonOpt; i++) { wsprintfW(o_monN[i], i == 0 ? L"主显示器" : L"显示器 %d", i + 1); o_mon[i] = o_monN[i]; }
+    o_sbMon[0] = L"跟随 Dock";
+    for (int i = 0; i < g_nmonOpt && i < 8; i++) {
+        wsprintfW(o_sbMonN[i], i == 0 ? L"主显示器" : L"显示器 %d", i + 1);
+        o_sbMon[i + 1] = o_sbMonN[i];
+    }
     int P;
 
     P = 0;   /* ---- 通用 ---- */
@@ -10935,22 +13637,14 @@ static void BuildRows(void) {
     RTog(P, L"防止被清理工具关闭", &cfg.guardian, L"启动一个极小的守护进程（约 1 MB），被结束后自动重新打开"); Perf(1);
     RTog(P, L"隐藏系统托盘图标", &cfg.trayHide, L"打开后右下角通知区域也不再显示 MiniDock 图标（仍可用快捷键或右键 Dock 打开设置）");
     RTog(P, L"右键菜单显示“任务管理器”", &cfg.mnTaskMgr, NULL);
-    RHdr(P, L"托盘应用常驻");
-    RTxt(P, L"自选应用运行时显示在 Dock 最右侧，隐藏到系统托盘后保留，退出后移除。请打开应用主窗口后添加；点击右侧图标可恢复该窗口。", 72);
-    RBtn(P, L"从已打开的应用窗口添加…", A_TRAYADD);
-    for (int i = 0; i < g_ntrayApps; i++) {
-        RBtn(P, L"", A_TRAYREMOVE + i);
-        Row *r = LastRow();
-        _snwprintf(r->dyn, 199, L"移除 %s（%s）", g_trayApps[i].name, PathFindFileNameW(g_trayApps[i].exe));
-        r->dyn[199] = 0;
-        r->label = r->dyn;
-    }
     RHdr(P, L"网页应用");
     RTog(P, L"网页默认以应用窗口打开", &cfg.webApp, L"使用 Edge / Chrome 的独立窗口模式，不再显示为浏览器标签页");
     RCmb(P, L"网页使用的浏览器", &cfg.browser, o_browser, 5);
     RHdr(P, L"任务栏");
     RCmb(P, L"隐藏系统任务栏", &cfg.taskHide, o_taskhide, 3);
     RTog(P, L"任务栏显示在屏幕顶部", &cfg.taskTop, L"把系统任务栏移到屏幕顶部；需要重启资源管理器生效，且不能与顶部状态栏同时使用"); Dep(&cfg.statusBar, 1, 1);
+    RTxt(P, L"系统要求：此功能仅适用于 Windows 11 26H2（OS 内部版本 26300）及以上版本。低于此版本时，Windows 不提供受支持的任务栏位置设置；请通过下方“打开任务栏设置”进入系统设置。", 52);
+    RBtn(P, L"打开 Windows 任务栏设置", A_TASKBARSET);
     RTog(P, L"Ctrl + 悬停临时显示任务栏", &cfg.taskPeek, L"仅对“永久隐藏”有效：按住 Ctrl 把鼠标移到任务栏边缘时临时显示"); Dep(&cfg.taskHide, 2, 0);
     RTog(P, L"任务栏透明", &cfg.taskTrans, L"让任务栏底板半透明；关闭后恢复系统原样"); Dep(&cfg.taskHide, 0, 0);
     RSl(P, L"任务栏不透明度", &cfg.taskAlpha, 20, 100, L" %"); Dep(&cfg.taskTrans, 1, 0);
@@ -10995,6 +13689,7 @@ static void BuildRows(void) {
     RHdr(P, L"兼容模式");
     RSl(P, L"模糊强度（仅系统不支持实时模糊时使用）", &cfg.blur, 1, 14, L""); Dep(&cfg.bgMode, 2, 0);
     RSl(P, L"场景切换后毛玻璃刷新间隔", &cfg.frostHold, 1, 10, L" 秒");
+    PageFooter(P);
 
     P = 21;  /* ---- 图标样式 ---- */
     RHdr(P, L"图标底盘（macOS 风格圆角方块）");
@@ -11018,21 +13713,29 @@ static void BuildRows(void) {
     RSl(P, L"深色开始（分钟，19:00 = 1140）", &cfg.iconDarkFrom, 0, 1439, L""); Dep(&cfg.iconDarkMode, 2, 2);
     RSl(P, L"深色结束（分钟，07:00 = 420）", &cfg.iconDarkTo, 0, 1439, L""); Dep(&cfg.iconDarkMode, 2, 2);
     RTxt(P, L"在“图标自定义 → 批量设置图标”中点击任意应用，可以单独为它选择深色图标；没有深色图标的程序继续使用原图标。", 44);
+    PageFooter(P);
 
     P = 1;   /* ---- Dock 位置与显示（并入“个性化”） ---- */
     RHdr(P, L"位置");
     RCmb(P, L"Dock 位置（居中）", &cfg.edge, o_edge, 4);
     RCmb(P, L"显示在", &cfg.monitor, o_mon, g_nmonOpt);
+    RTog(P, L"在所有显示器同步显示 Dock", &cfg.mirrorAll, L"开启后会在每台已连接显示器显示 Dock；关闭后仅显示在上方选择的显示器");
+    RTog(P, L"跟随鼠标所在显示器", &cfg.monFollow, L"开启后 Dock 会自动移到鼠标所在的显示器，在任意屏幕上都能唤出");
+    RBtn(P, L"打开 Windows 显示设置", A_DISPSET);
     RSl(P, L"距屏幕边缘", &cfg.margin, 0, 150, L" px");
     RHdr(P, L"显示方式");
     RCmb(P, L"显示模式", &cfg.mode, o_mode, 3);
+    RTog(P, L"网页 / 视频全屏时禁止鼠标唤出 Dock", &cfg.fsNoPeek, L"浏览器全屏、播放器全屏时，鼠标滑到屏幕边缘也不显示 Dock；全局快捷键仍可临时唤出");
     RTog(P, L"最大化窗口避让 Dock", &cfg.reserve, L"像 macOS 一样为 Dock 预留桌面空间"); Dep(&cfg.mode, 0, 0);
     PageFooter(P);
 
-    P = 3;   /* ---- 动画与交互 ---- */
+    P = 3;   /* ---- 交互动效：悬停与窗口缩放 ---- */
     RHdr(P, L"悬停");
     RTog(P, L"悬停放大图标", &cfg.zoom, NULL);
     RSl(P, L"放大后大小", &cfg.zoomSize, 32, 220, L" px"); Dep(&cfg.zoom, 1, 0);
+    RTog(P, L"悬停高亮底板", &cfg.iconHover, L"鼠标指到的图标后面淡入一块柔和的圆角底板");
+    RTog(P, L"按压反馈", &cfg.iconPress, L"按下图标时轻微收缩，松开时带一点弹性回弹");
+    RTog(P, L"提示标签淡入淡出", &cfg.labelFade, L"图标名称标签渐变出现并随指针在图标之间移动");
     RTog(P, L"悬停运行中的应用显示窗口预览", &cfg.preview, L"使用系统缩略图，仅悬停时占用"); Perf(1);
     RTog(P, L"多窗口应用悬停显示窗口列表", &cfg.pvList, L"开启后，同一应用多个窗口时悬停弹出窗口列表（点击切换）；关闭则平铺缩略图"); Dep(&cfg.preview, 1, 0);
     RHdr(P, L"窗口缩放");
@@ -11042,14 +13745,48 @@ static void BuildRows(void) {
     RSl(P, L"飞入飞出动画时长", &cfg.animSpeed, 200, 1000, L" ms"); Dep(&cfg.minAnim, 1, 0);
     RCmb(P, L"动画风格", &cfg.minStyle, o_minstyle, 2); Dep(&cfg.minAnim, 1, 0);
     RTxt(P, L"压缩飞入：窗口本体逐步缩小压回 Dock 图标，再从图标放大还原。图标飞入：窗口淡出并滑向图标、从图标非线性弹出，避免 Chromium 类窗口缩放白底。", 60);
-    RHdr(P, L"起动台");
+    PageFooter(P);
+
+    P = 31;  /* ---- 交互动效：启动台 ---- */
+    RHdr(P, L"开关");
+    RTogA(P, L"在 Dock 显示启动台图标", A_SYS0 + SYS_LAUNCH, L"与“系统图标”页中的起动台开关同步");
+    RTog(P, L"启用小启动台模式", &cfg.lpSmall, L"居中的紧凑窗口，可拖动边缘调整大小。与大启动台共用应用列表、标签和背景设置。");
+    RTog(P, L"小启动台第一行显示固定与最近使用", &cfg.lpRecent, L"右键应用可固定到最前面或从最近使用中移除，也可添加 / 移动到标签组"); Dep(&cfg.lpSmall, 1, 0);
+    { WCHAR hk[96], lbl[160]; static WCHAR lhk[200]; HkTextOf(cfg.lpHkMods, cfg.lpHkVk, hk, 96); wsprintfW(lbl, L"修改小启动台快捷键（当前：%s）", hk); lstrcpyW(lhk, lbl); RBtn(P, lhk, A_LPHKEDIT); }
+    RBtn(P, L"清空最近使用记录", A_LPRECCLR);
+    RHdr(P, L"布局");
     RSl(P, L"每页列数", &cfg.lpCols, 3, 12, L" 列");
     RSl(P, L"每页行数", &cfg.lpRows, 2, 8, L" 行");
     RTog(P, L"起动台磨砂玻璃背景", &cfg.lpFrost, L"开启后背景为模糊桌面；关闭可降低资源占用"); Perf(1);
     RSl(P, L"启动台背景不透明度", &cfg.lpOpacity, 0, 100, L" %");
     RTog(P, L"允许启动台标签切换", &cfg.lpTabs, L"关闭后启动台固定显示全部应用，不再显示顶部分类标签");
-    RTxt(P, L"起动台左右滑动翻页（鼠标拖动 / 滚轮 / 方向键）。拖动图标可以调整位置，拖到另一个图标上会合并成文件夹（点开文件夹可重命名，右键里可移出），拖到屏幕左右边缘会翻页；右上角“＋”可添加自定义的应用、文件、网址。", 72);
+    RTxt(P, L"启动台顶部标签可左键拖动排序，右键可重命名或删除。点击“批量编辑”后可勾选多个应用，再右键选择目标标签或设为无分类。左右滑动翻页；拖动图标可以调整位置，拖到另一个图标上会合并成文件夹。", 72);
     RBtn(P, L"重置起动台布局", A_LPRESET);
+    RHdr(P, L"搜索引擎");
+    RTog(P, L"在启动台显示搜索引擎", &cfg.engOn, L"关闭后启动台不再显示引擎条，回车仍按第一个启用的引擎搜索");
+    RBtn(P, L"启用的搜索引擎…", A_ENG1);
+    RBtn(P, L"搜索引擎浏览器配置…", A_ENG2);
+    PageFooter(P);
+    P = 34;   /* ---- 搜索引擎：一个引擎一行，集中管理 ---- */
+    RHdr(P, L"搜索引擎");
+    RTxt(P, L"列表顺序就是启动台引擎条的顺序。每行右侧依次是：上移 / 下移、颜色（圆点就是当前颜色）、重命名（铅笔）、删除（垃圾桶，需确认）。", 44);
+    for (int e = 0; e < g_neng && e < 24; e++) REngRow(P, e);
+    RHdr(P, L"自定义搜索引擎");
+    RBtn(P, L"添加自定义搜索引擎…", A_ENGADD);
+    RTxt(P, L"添加时依次询问名称与网址；网址中用 %s 表示搜索词，例如 https://example.com/search?q=%s。", 44);
+    PageFooter(P);
+
+    P = 35;   /* ---- 搜索引擎浏览器 ---- */
+    RHdr(P, L"每个引擎使用的浏览器");
+    RTxt(P, L"0 = 默认浏览器，1 = Edge，2 = Chrome，3 = Firefox；对应浏览器不存在时回退到默认浏览器。", 44);
+    {
+        static const WCHAR *o_engbr2[5] = { L"默认浏览器", L"Microsoft Edge", L"Google Chrome", L"Mozilla Firefox", L"系统默认（同默认浏览器）" };
+        for (int e = 0; e < g_neng; e++) RCmb(P, g_eng[e].name, &g_eng[e].browser, o_engbr2, 5);
+    }
+    PageFooter(P);
+
+
+    P = 32;  /* ---- 交互动效：其他交互 ---- */
     RHdr(P, L"文件夹与应用组");
     RTog(P, L"点击文件夹弧形展开", &cfg.folderFan, L"像 macOS 一样列出最近的文件，点击即可打开");
     RLink(P, L"弧形展开设置", 22, NULL); Dep(&cfg.folderFan, 1, 0);
@@ -11062,20 +13799,21 @@ static void BuildRows(void) {
     RTog(P, L"自动识别全屏游戏", &cfg.gameAuto, L"独占全屏（Direct3D）游戏自动生效；其它游戏可手动加入列表");
     RBtn(P, L"将当前前台程序加入 / 移出游戏列表", A_GAMEADD);
     RTxt(P, L"点击会切换当前前台程序的游戏列表状态：未加入则加入，已加入则移除。游戏模式同时隐藏 Dock 和顶部状态栏。", 38);
-    PageFooter(P);
+        PageFooter(P);
 
     P = 22;  /* ---- 弧形展开 ---- */
     RSl(P, L"弧度（0 = 垂直展开）", &cfg.fanArc, 0, 100, L"");
     RTog(P, L"反方向展开", &cfg.fanReverse, L"反转文件夹弧形展开的弯曲方向");
     RSl(P, L"纵向间隔", &cfg.fanGap, 0, 40, L" px");
     RTog(P, L"允许把文件从弧形展开中拖出", &cfg.fanDrag, L"关闭后，点击文件只会打开它，不会误触拖拽");
-    RCmb(P, L"拖出文件时", &cfg.fanCut, o_cut, 2); Dep(&cfg.fanDrag, 1, 0);
+    RCmb(P, L"拖出文件时", &cfg.fanCut, o_cut2, 2); Dep(&cfg.fanDrag, 1, 0);
     RHdr(P, L"文件名标签颜色");
     RCol(P, L"浅色模式：标签背景", &cfg.fanBgL);
     RCol(P, L"浅色模式：字体颜色", &cfg.fanFgL);
     RCol(P, L"深色模式：标签背景", &cfg.fanBgD);
     RCol(P, L"深色模式：字体颜色", &cfg.fanFgD);
     RTxt(P, L"展开后点击空白处关闭；可把图标拖出到桌面或资源管理器，右键图标可打开、定位、复制路径或移到回收站。", 44);
+    PageFooter(P);
 
     P = 23;  /* ---- 应用组 ---- */
     RCmb(P, L"打开位置", &cfg.groupPos, o_gpos, 2);
@@ -11084,17 +13822,21 @@ static void BuildRows(void) {
     RSl(P, L"背景不透明度", &cfg.grpOpacity, 20, 100, L" %");
     RCol(P, L"背景颜色（自动跟随主题）", &cfg.grpBg);
     RTxt(P, L"把一个图标拖到另一个图标上，停留片刻即可合成应用组；组内图标可拖动排序，末尾的“＋”可添加任意位置的文件 / 文件夹 / 网址，右键可移除或新建快捷方式；组内保存的是位置链接，移除不会删除源文件。右键组图标可更改图标。“临时周转组”重启或关机后自动清空，可把文件从组里拖出到别处。", 96);
+    PageFooter(P);
 
     P = 4;   /* ---- 小组件 ---- */
     RBtn2(P, L"一键全部开启", A_ALLWIDGETON, L"一键全部关闭", A_ALLWIDGETOFF);
     RHdr(P, L"小组件布局");
     RTxt(P, L"Dock 停靠在左侧或右侧时，小组件会收纳为一个 1×1 入口；点击入口可查看并打开所有已启用的小组件。", 42);
     RTog(P, L"合并小组件为一个胶囊", &cfg.wMerge, L"开启：所有小组件放进一个圆角胶囊；关闭：每个小组件一个独立图标，之间留间隔"); Perf(1);
+    RSl(P, L"Dock 小组件紧凑间距", &cfg.widgetCompact, 25, 100, L"%");
+    RTxt(P, L"仅调整 Dock 底部 / 侧边小组件之间及其与 Dock 的间距，不影响应用图标间距、顶部状态栏或小组件展开面板。", 36);
     RTog(P, L"macOS 式顶部状态栏", &cfg.statusBar, L"左侧 MiniDock 设置、右侧时间/日期/控制中心/托盘/CPU/电量/WiFi；开启后 Dock 不再显示这些小组件"); Perf(1);
     RLink(P, L"状态栏设置", 30, NULL); Dep(&cfg.statusBar, 1, 0);
+    RTxt(P, L"如需只保留顶部状态栏，可在“状态栏设置”中开启“仅显示顶部状态栏（隐藏 Dock）”。", 36); Dep(&cfg.statusBar, 1, 0);
     RCmb(P, L"小组件位置", &cfg.wSide, o_wside, 2);
-    RCmb(P, L"小组件顺序", &cfg.wOrder, o_worder, 2);
-    RTxt(P, L"点击“时间与日期”会在其上方弹出日历（支持切换年月、定位今天、显示农历和干支历）；右键小组件可以关闭它、移动到另一侧或交换顺序。", 44);
+    RTxt(P, L"拖动 Dock 上的小组件即可调整顺序；左右侧 Dock 点击小组件入口后，可在列表中拖动排序。顺序会自动保存。", 44);
+    RTxt(P, L"点击“时间与日期”会弹出日历（支持切换年月、定位今天、显示农历和干支历）；右键小组件可以关闭它或移动到另一侧。", 44);
     RHdr(P, L"通知小组件");
     RTog(P, L"在 Dock 上显示通知小组件", &cfg.notifyW, L"收集微信、QQ、Telegram、邮件等应用的任务栏闪烁 / 未读提醒，并在对应图标上显示红点"); Perf(1);
     RTxt(P, L"说明：系统自带的通知弹窗内容无法被第三方程序读取，所以这里接管的是“应用请求你注意”的提醒，点击即可跳到对应窗口。", 44);
@@ -11112,11 +13854,18 @@ static void BuildRows(void) {
     RLink(P, L"速记说明", 26, NULL); Dep(&cfg.notes, 1, 0);
     RTog(P, L"计时器 / 待办", &cfg.toolW, L"倒计时、秒表与待办清单，待办会自动保存"); Perf(1);
     RTog(P, L"电源小组件（关机 / 重启 / 锁屏）", &cfg.powerW, L"一个 1×1 的电源图标，点击后在小框内选择关机、重启或锁屏");
+    RTog(P, L"输入法小组件", &cfg.imeW, L"在 Dock 上显示当前输入法（中 / EN），点击即可切换；无需开启顶部状态栏"); Perf(1);
+    RTog(P, L"电池健康小组件", &cfg.battW, L"图标实时显示电量，点击弹出毛玻璃面板：健康度、设计容量、满充容量、循环次数");
     PageFooter(P);
 
     P = 30;  /* ---- 状态栏设置 ---- */
+    RHdr(P, L"开关");
     RTog(P, L"macOS 式顶部状态栏", &cfg.statusBar, L"开启后左侧为 MiniDock 菜单，右侧为时间 / 控制中心 / 托盘 / 电量等"); Perf(1);
+    RTog(P, L"仅显示顶部状态栏（隐藏 Dock）", &cfg.sbOnly, L"开启后保留顶部状态栏，隐藏底部 / 侧边 Dock；关闭后恢复 Dock。需要同时开启顶部状态栏。"); Dep(&cfg.statusBar, 1, 0); Perf(1);
+    RCmb(P, L"状态栏所在显示器", &cfg.sbMonitor, o_sbMon, g_nmonOpt + 1); Dep(&cfg.statusBar, 1, 0);
+    RBtn(P, L"打开 Windows 显示设置", A_DISPSET); Dep(&cfg.statusBar, 1, 0);
     RTxt(P, L"开启顶部状态栏后，这里会显示它全部的样式、位置与显示项配置。", 40); Dep(&cfg.statusBar, 0, 0);
+    RHdr(P, L"个性化");
     int sbCfgStart = g_nrow;
     RTog(P, L"弹窗毛玻璃", &cfg.sbPopFrost, L"控制中心 / 通知 / 时间日期 / MiniDock 菜单等弹窗使用磨砂玻璃；关闭后为纯色卡片");
     RSl(P, L"毛玻璃模糊程度", &cfg.sbPopBlur, 0, 100, L" %"); Dep(&cfg.sbPopFrost, 1, 0);
@@ -11125,6 +13874,10 @@ static void BuildRows(void) {
     RSl(P, L"不透明度", &cfg.sbOpacity, 0, 100, L" %");
     RSl(P, L"圆角", &cfg.sbRadius, 0, 24, L" px");
     RTog(P, L"显示边框线", &cfg.sbBorder, L"关闭后状态栏不再描一圈细边框，和屏幕边缘更干净地融合");
+    RHdr(P, L"动画");
+    RTog(P, L"悬停动画", &cfg.sbAnim, L"高亮块渐变并带一点弹性；关闭后立即切换，最省电");
+    RSl(P, L"悬停动画时长", &cfg.sbAnimMs, 60, 400, L" ms"); Dep(&cfg.sbAnim, 1, 0);
+    RTog(P, L"按压反馈", &cfg.sbPress, L"按下小组件时高亮块变深并轻微收缩"); Dep(&cfg.sbAnim, 1, 0);
     RTog(P, L"电池小组件", &cfg.sbBattery, L"关闭后顶部状态栏不再显示电池图标与电量");
     RSl(P, L"高度", &cfg.sbHeight, 22, 48, L" px");
     RSl(P, L"距屏幕顶部距离", &cfg.sbTopGap, 0, 80, L" px");
@@ -11135,6 +13888,7 @@ static void BuildRows(void) {
     RTog(P, L"最大化窗口时状态栏不透明（模糊/纯色）", &cfg.sbAutoOpaque, L"窗口最大化时状态栏变成不透明，避免透明条压住窗口内容；取消最大化后恢复透明");
     RTxt(P, L"顶部状态栏与「任务栏置顶」不要同时开启：任务栏在顶部时状态栏会自动排到任务栏下方，若两者同时置顶会互相遮挡。", 56);
     for (int i = sbCfgStart; i < g_nrow; i++) { g_row[i].dep = &cfg.statusBar; g_row[i].depVal = 1; g_row[i].depNeg = 0; }
+    PageFooter(P);
 
     P = 24;  /* ---- 时间与日期样式 ---- */
     RCmb(P, L"显示内容", &cfg.clockShow, o_clock, 3);
@@ -11146,6 +13900,7 @@ static void BuildRows(void) {
     RTog(P, L"日期加粗", &cfg.clockBoldD, NULL); Dep(&cfg.clockShow, 1, 1);
     RCol(P, L"浅色模式字体颜色", &cfg.clockColLight);
     RCol(P, L"深色模式字体颜色", &cfg.clockColDark);
+    PageFooter(P);
 
     P = 25;  /* ---- 倒影设置 ---- */
     RCmb(P, L"倒影位置", &cfg.reflMode, o_reflmode, 2);
@@ -11153,6 +13908,7 @@ static void BuildRows(void) {
     RSl(P, L"倒影大小", &cfg.reflSize, 10, 80, L" %");
     RSl(P, L"与 Dock 的距离", &cfg.reflGap, 0, 30, L" px");
     RSl(P, L"倒影不透明度", &cfg.reflOpacity, 0, 100, L" %");
+    PageFooter(P);
 
     P = 26;  /* ---- 速记 ---- */
     RTxt(P, L"点击 Dock 上的“速记”图标打开：左侧是已临时保存的速记列表，点击即可预览与修改；支持加粗、倾斜和项目符号；“临时保存”只保存在速记里，可随时删除，也可导出为 txt（导出位置可选桌面、文档、下载或自定义文件夹）。关闭窗口时未保存的内容会自动临时保存。", 130);
@@ -11174,6 +13930,7 @@ static void BuildRows(void) {
     P = 28;  /* ---- 系统图标 ---- */
     RTxt(P, L"勾选后会添加到 Dock：开始、设置、资源管理器、此电脑、浏览器、起动台在最左侧，回收站在最右侧。起动台会以全屏网格列出所有应用，支持直接输入搜索。", 50);
     for (int k = 0; k < SYS_N; k++) RTogA(P, g_sysName[k], A_SYS0 + k, NULL);
+    RTog(P, L"起动台使用小窗口模式", &cfg.lpSmall, L"快捷键可在“交互动效”页修改");
 
     P = 27;  /* ---- 批量设置图标 ---- */
     RHdr(P, L"从文件夹批量设置图标");
@@ -11221,6 +13978,8 @@ static void BuildRows(void) {
     P = 6;   /* ---- 性能 ---- */
     RHdr(P, L"当前占用");
     NewRow(P, R_STAT, L"内存（工作集 / 私有）", 48);
+    RHdr(P, L"电池健康");
+    RTxt(P, L"点击顶部状态栏的电池图标可读取设计容量、当前满充容量、健康度与循环次数。数据由 Windows 电池 WMI 接口读取；固件未提供的项目会显示“暂不可用”，不会以估算值代替。", 58);
     RHdr(P, L"预设");
     RBtn2(P, L"低资源占用模式", A_LOWMODE, L"适中模式（推荐）", A_RECMODE);
     RBtn(P, L"高资源占用模式（全部特效）", A_HIGHMODE);
@@ -11248,6 +14007,12 @@ static void BuildRows(void) {
     RTog(P, L"系统托盘", &cfg.trayW, L"点击打开系统托盘"); Perf(1);
     RTog(P, L"顶部状态栏", &cfg.statusBar, L"独立窗口 + 定时刷新"); Perf(2);
     RTog(P, L"状态栏磨砂", &cfg.sbFrost, NULL); Dep(&cfg.statusBar, 1, 0); Perf(1);
+    RTog(P, L"状态栏动画", &cfg.sbAnim, L"状态栏悬停/按压的过渡动画"); Dep(&cfg.statusBar, 1, 0); Perf(1);
+    RTog(P, L"菜单磨砂模糊", &cfg.menuFrost, L"右键菜单背后的模糊快照；关闭后为纯色菜单"); Perf(1);
+    RTog(P, L"图标悬停动画", &cfg.iconHover, L"鼠标划过图标的高亮过渡"); Perf(1);
+    RTog(P, L"图标按压动画", &cfg.iconPress, L"点击图标时的下沉反馈"); Perf(1);
+    RTog(P, L"应用组扇形展开", &cfg.folderFan, L"应用组以扇形展开图标，关闭后改为列表式展开"); Perf(2);
+    RTxt(P, L"多显示器“同时显示”会为每块屏幕各维护一条镜像窗口，占用随屏幕数量增加；只在一屏使用时可切换为“显示在单块显示器”降低占用。", 44);
     RTog(P, L"运行中应用扫描", &cfg.showRunning, L"定时枚举窗口"); Perf(2);
     RTog(P, L"守护进程", &cfg.guardian, L"额外的守护进程"); Perf(1);
     RTog(P, L"右键菜单毛玻璃", &cfg.menuFrost, L"打开菜单时截取并模糊背景"); Perf(2);
@@ -11256,16 +14021,16 @@ static void BuildRows(void) {
     RTog(P, L"时间显示秒数", &cfg.clockSec, L"每秒刷新一次"); Perf(2);
     RTog(P, L"弧形展开文件夹", &cfg.folderFan, L"点击文件夹时枚举并加载文件图标"); Perf(1);
     RTog(P, L"状态栏避让窗口", &cfg.sbMaxAvoid, L"向系统登记为 AppBar，最大化窗口会避开状态栏"); Dep(&cfg.statusBar, 1, 0); Perf(1);
+    PageFooter(P);
 
     P = P_ABOUT;   /* ---- 关于（含配置与备份） ---- */
     RTxt(P, L"ABOUT", 300);
     RHdr(P, L"检查更新");
-    RTxt(P, L"UPDATE", 56);
-    RBtn2(P, L"检查更新", A_CHECKUPD, L"下载并校验更新", A_DOWNUPD);
-    RBtn(P, L"重启并完成更新", A_APPLYUPD);
-    RTog(P, L"每天自动检查一次更新", &cfg.updChk, L"只在后台查询版本号，不会自动下载");
-    RTxt(P, L"下载时依次测速 gh-proxy.com、ghfast.top 等镜像并选最快的；校验 GitHub 公布的 SHA-256 之后才替换程序，校验不通过则保留当前版本。", 68);
-    RBtn2(P, L"打开发布页", A_OPENUPD, L"打开 GitHub 仓库", A_OPENREPO);
+    RTxt(P, L"UPDATE", 40);
+    RBtn2(P, L"检查更新", A_CHECKUPD, L"前往下载最新版本", A_OPENUPD);
+    RTog(P, L"每天自动检查一次更新", &cfg.updChk, L"仅访问 GitHub 的 Releases 接口，不上传任何信息");
+    RTog(P, L"检查预发布版本（Beta / RC）", &cfg.updPre, L"开启后也会检查 GitHub 上的预发布版本；关闭后仅检查正式稳定版");
+    RBtn(P, L"打开 GitHub 仓库（wang01116/MiniDock）", A_OPENREPO);
     RHdr(P, L"配置文件位置");
     NewRow(P, R_TEXT, g_dir, 32);
     RBtn2(P, L"更改位置…", A_LOCCHANGE, L"恢复默认位置", A_LOCRESET);
@@ -11289,64 +14054,103 @@ static void BuildRows(void) {
 
 /* ---- visibility / layout ---- */
 static ARGB cBg, cSide, cCard, cLine, cText, cSub, cHover, cTrack;
+
+/* ---- WinUI look: one accent, one set of corner radii, and small eased animations ---- */
+#define UI_R_CARD 8      /* settings cards */
+#define UI_R_CTRL 5      /* buttons, combo boxes, value boxes, colour swatches */
+#define UI_R_NAV 6       /* sidebar items, hovered rows */
+static BOOL UiHC(void) {   /* Windows "High contrast" theme active */
+    HIGHCONTRASTW hc;
+    ZeroMemory(&hc, sizeof hc);
+    hc.cbSize = sizeof hc;
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+}
+static ARGB SysArgb(int idx) { COLORREF c = GetSysColor(idx); return ARGBC(255, GetRValue(c), GetGValue(c), GetBValue(c)); }
+static ARGB UiAccent(void) { if (g_uiHC) return SysArgb(COLOR_HIGHLIGHT); return g_uiDark ? ARGBC(255, 0, 120, 212) : ARGBC(255, 0, 103, 192); }
+static ARGB UiOnAccent(void) { return g_uiHC ? SysArgb(COLOR_HIGHLIGHTTEXT) : ARGBC(255, 255, 255, 255); }
+static ARGB CtrlFill(void) { if (g_uiHC) return SysArgb(COLOR_WINDOW); return g_uiDark ? ARGBC(255, 53, 53, 56) : ARGBC(255, 252, 252, 252); }
+/* scales the colour's own alpha, so translucent Mica overlays keep their strength */
+static ARGB WithA(ARGB c, float a) { a = a < 0.f ? 0.f : a > 1.f ? 1.f : a; return (c & 0x00FFFFFFu) | ((ARGB)(a * (float)(c >> 24) + 0.5f) << 24); }
+static ARGB LerpC(ARGB a, ARGB b, float t) {
+    ARGB o = 0;
+    for (int sh = 0; sh <= 24; sh += 8) {
+        float x = (float)((a >> sh) & 255), y = (float)((b >> sh) & 255);
+        o |= (ARGB)(x + (y - x) * t + 0.5f) << sh;
+    }
+    return o;
+}
+static float g_uiDt = 16.f, g_navHA[NENT], g_navPillY = -1.f, g_pgA = 1.f;
+static DWORD g_uiTick, g_pgT0;
+static BOOL g_uiBusy;
+/* exponential approach: frame-rate independent, always lands exactly on the target */
+static float UiStep(float cur, float tgt, float ms) {
+    float v = cur + (tgt - cur) * (1.f - expf(-g_uiDt / ms));
+    if (fabsf(tgt - v) < 0.01f) return tgt;
+    g_uiBusy = TRUE;
+    return v;
+}
 /* hand-drawn vector icons for the settings sidebar (no font glyphs) */
 /* One consistent, modern line-icon set for the sidebar: 24-unit grid, round caps, one stroke weight,
    one optical centre. Order matches g_ent[]: 通用 / 个性化 / 交互动效 / 图标自定义 / 状态栏与小组件 /
    右键菜单配置 / 性能 / 关于 */
 static int EntIndex(int page) { for (int i = 0; i < NENT; i++) if (g_ent[i] == page) return i; return 0; }
 static void DrawTabIcon(GpGraphics *g, int i, float x, float y, float s, ARGB c) {
-    float sw = s * 0.09f;
+    /* one family: 24-unit grid, 1.5 px strokes, open shapes, a few filled dots as accents */
+    float sw = s * 0.085f;
     if (sw < 1.3f) sw = 1.3f;
     GpPen *p = MiPen(c, sw);
     float cx = x + s / 2, cy = y + s / 2;
     float u = s / 24.f;
     switch (i) {
-    case 0:   /* 通用: three sliders */
+    case 0:   /* 通用: three sliders with ring knobs */
         for (int k = 0; k < 3; k++) {
-            float ly = (float)(k - 1) * 6.f;
-            float kx = (k == 0) ? -3.2f : (k == 1 ? 3.6f : -0.8f);
-            GdipDrawLine(g, p, cx - 8.f * u, cy + ly * u, cx + 8.f * u, cy + ly * u);
-            FillRR(g, c, cx + (kx - 2.3f) * u, cy + (ly - 2.3f) * u, 4.6f * u, 4.6f * u, 2.3f * u);
+            float ly = (float)(k - 1) * 6.6f, kx = (k == 0) ? -3.4f : (k == 1 ? 3.6f : -0.6f);
+            GdipDrawLine(g, p, cx - 9.f * u, cy + ly * u, cx + (kx - 2.9f) * u, cy + ly * u);
+            GdipDrawLine(g, p, cx + (kx + 2.9f) * u, cy + ly * u, cx + 9.f * u, cy + ly * u);
+            GdipDrawEllipse(g, p, cx + (kx - 2.4f) * u, cy + (ly - 2.4f) * u, 4.8f * u, 4.8f * u);
         }
         break;
-    case 1:   /* 个性化: paint brush */
-        GdipDrawLine(g, p, cx - 6.6f * u, cy + 6.6f * u, cx + 3.0f * u, cy - 3.0f * u);
-        GdipDrawLine(g, p, cx + 3.0f * u, cy - 3.0f * u, cx + 6.2f * u, cy - 6.2f * u);
-        FillRR(g, c, cx + 4.6f * u, cy - 8.4f * u, 3.6f * u, 3.6f * u, 1.8f * u);
+    case 1: { /* 个性化: palette */
+        static const float dx[3] = { -4.4f, 0.2f, 4.6f }, dy[3] = { -0.6f, -4.6f, -0.2f };
+        GdipDrawEllipse(g, p, cx - 9.f * u, cy - 8.4f * u, 18.f * u, 16.8f * u);
+        for (int k = 0; k < 3; k++) FillRR(g, c, cx + (dx[k] - 1.4f) * u, cy + (dy[k] - 1.4f) * u, 2.8f * u, 2.8f * u, 1.4f * u);
+        GdipDrawEllipse(g, p, cx + 1.4f * u, cy + 2.6f * u, 4.4f * u, 4.4f * u);
         break;
-    case 2:   /* 交互动效: motion chevrons */
-        for (int k = 0; k < 3; k++) {
-            float ox = (float)k * 5.0f - 6.4f;
-            GdipDrawLine(g, p, cx + ox * u, cy - 5.2f * u, cx + (ox + 3.6f) * u, cy);
-            GdipDrawLine(g, p, cx + (ox + 3.6f) * u, cy, cx + ox * u, cy + 5.2f * u);
+    }
+    case 2: { /* 交互动效: four-point sparkle */
+        static const float px[8] = { 0, 2.4f, 9.f, 2.4f, 0, -2.4f, -9.f, -2.4f }, py[8] = { -9.f, -2.4f, 0, 2.4f, 9.f, 2.4f, 0, -2.4f };
+        for (int k = 0; k < 8; k++) {
+            int n = (k + 1) & 7;
+            GdipDrawLine(g, p, cx + px[k] * u, cy + py[k] * u, cx + px[n] * u, cy + py[n] * u);
         }
         break;
-    case 3:   /* 图标自定义: app tile with a spark */
-        StrokeRR(g, c, sw, cx - 7.8f * u, cy - 7.8f * u, 15.6f * u, 15.6f * u, 4.6f * u);
-        GdipDrawLine(g, p, cx, cy - 4.0f * u, cx, cy + 4.0f * u);
-        GdipDrawLine(g, p, cx - 4.0f * u, cy, cx + 4.0f * u, cy);
+    }
+    case 3:   /* 图标自定义: 2x2 tiles */
+        for (int k = 0; k < 4; k++)
+            StrokeRR(g, c, sw, cx + ((k & 1) ? 1.6f : -8.4f) * u, cy + ((k & 2) ? 1.6f : -8.4f) * u, 6.8f * u, 6.8f * u, 2.f * u);
         break;
-    case 4:   /* 状态栏与小组件 */
-        FillRR(g, c, cx - 8.f * u, cy - 7.6f * u, 16.f * u, 3.6f * u, 1.8f * u);
-        StrokeRR(g, c, sw, cx - 8.f * u, cy - 1.8f * u, 7.2f * u, 8.6f * u, 2.4f * u);
-        StrokeRR(g, c, sw, cx + 0.8f * u, cy - 1.8f * u, 7.2f * u, 8.6f * u, 2.4f * u);
+    case 4:   /* 状态栏与小组件: window with a bar and a widget */
+        StrokeRR(g, c, sw, cx - 9.f * u, cy - 7.5f * u, 18.f * u, 15.f * u, 3.f * u);
+        GdipDrawLine(g, p, cx - 9.f * u, cy - 3.2f * u, cx + 9.f * u, cy - 3.2f * u);
+        FillRR(g, c, cx - 6.4f * u, cy - 6.2f * u, 1.8f * u, 1.8f * u, 0.9f * u);
+        StrokeRR(g, c, sw, cx - 6.2f * u, cy - 0.4f * u, 7.f * u, 4.6f * u, 1.6f * u);
         break;
-    case 5:   /* 右键菜单: panel with a ticked entry */
-        StrokeRR(g, c, sw, cx - 8.f * u, cy - 8.f * u, 16.f * u, 13.f * u, 3.f * u);
-        for (int k = 0; k < 2; k++)
-            GdipDrawLine(g, p, cx - 5.4f * u, cy - 4.6f * u + k * 3.8f * u, cx + 1.6f * u, cy - 4.6f * u + k * 3.8f * u);
-        GdipDrawLine(g, p, cx + 3.0f * u, cy + 2.4f * u, cx + 4.8f * u, cy + 4.2f * u);
-        GdipDrawLine(g, p, cx + 4.8f * u, cy + 4.2f * u, cx + 8.2f * u, cy - 0.6f * u);
+    case 5:   /* 右键菜单: panel with three entries */
+        StrokeRR(g, c, sw, cx - 7.2f * u, cy - 8.6f * u, 14.4f * u, 17.2f * u, 3.f * u);
+        GdipDrawLine(g, p, cx - 4.2f * u, cy - 3.8f * u, cx + 4.2f * u, cy - 3.8f * u);
+        GdipDrawLine(g, p, cx - 4.2f * u, cy + 0.2f * u, cx + 4.2f * u, cy + 0.2f * u);
+        GdipDrawLine(g, p, cx - 4.2f * u, cy + 4.2f * u, cx + 1.2f * u, cy + 4.2f * u);
         break;
     case 6:   /* 性能: gauge */
-        GdipDrawArc(g, p, cx - 8.f * u, cy - 6.4f * u, 16.f * u, 16.f * u, 180, 180);
-        GdipDrawLine(g, p, cx, cy + 2.4f * u, cx + 4.8f * u, cy - 3.0f * u);
-        FillRR(g, c, cx - 1.7f * u, cy + 0.7f * u, 3.4f * u, 3.4f * u, 1.7f * u);
+        GdipDrawArc(g, p, cx - 9.f * u, cy - 8.f * u, 18.f * u, 18.f * u, 180, 180);
+        GdipDrawLine(g, p, cx - 9.f * u, cy + 1.f * u, cx + 9.f * u, cy + 1.f * u);
+        GdipDrawLine(g, p, cx, cy + 1.f * u, cx + 4.6f * u, cy - 4.6f * u);
+        FillRR(g, c, cx - 1.6f * u, cy - 0.6f * u, 3.2f * u, 3.2f * u, 1.6f * u);
         break;
     default:  /* 关于: info */
-        GdipDrawEllipse(g, p, cx - 8.f * u, cy - 8.f * u, 16.f * u, 16.f * u);
-        FillRR(g, c, cx - 1.4f * u, cy - 5.4f * u, 2.8f * u, 2.8f * u, 1.4f * u);
-        FillRR(g, c, cx - 1.4f * u, cy - 1.2f * u, 2.8f * u, 6.6f * u, 1.4f * u);
+        GdipDrawEllipse(g, p, cx - 9.f * u, cy - 9.f * u, 18.f * u, 18.f * u);
+        FillRR(g, c, cx - 1.4f * u, cy - 5.6f * u, 2.8f * u, 2.8f * u, 1.4f * u);
+        GdipDrawLine(g, p, cx, cy - 1.4f * u, cx, cy + 5.2f * u);
         break;
     }
     GdipDeletePen(p);
@@ -11354,9 +14158,20 @@ static void DrawTabIcon(GpGraphics *g, int i, float x, float y, float s, ARGB c)
 
 static FrostSnap g_setFrost;
 static void SetFrostGrab(void);
-static void UiColors(void) {
-    if (g_uiDark) { cBg = ARGBC(255, 24, 25, 29); cSide = ARGBC(255, 32, 33, 38); cCard = ARGBC(255, 40, 41, 47); cLine = ARGBC(255, 58, 60, 68); cText = ARGBC(255, 236, 237, 242); cSub = ARGBC(255, 146, 150, 162); cHover = ARGBC(255, 50, 52, 60); cTrack = ARGBC(255, 78, 81, 92); }
-    else { cBg = ARGBC(255, 243, 244, 248); cSide = ARGBC(255, 234, 236, 242); cCard = ARGBC(255, 255, 255, 255); cLine = ARGBC(255, 232, 234, 240); cText = ARGBC(255, 28, 30, 38); cSub = ARGBC(255, 122, 126, 140); cHover = ARGBC(255, 244, 246, 251); cTrack = ARGBC(255, 212, 216, 228); }
+static void UiColors(void) {   /* Fluent / WinUI neutral palette */
+    if (g_uiDark) { cBg = ARGBC(255, 32, 32, 32); cSide = ARGBC(255, 28, 28, 29); cCard = ARGBC(255, 43, 43, 43); cLine = ARGBC(255, 62, 62, 62); cText = ARGBC(255, 250, 250, 250); cSub = ARGBC(255, 160, 160, 164); cHover = ARGBC(255, 52, 52, 52); cTrack = ARGBC(255, 128, 128, 132); }
+    else { cBg = ARGBC(255, 243, 243, 243); cSide = ARGBC(255, 238, 238, 240); cCard = ARGBC(255, 251, 251, 251); cLine = ARGBC(255, 229, 229, 229); cText = ARGBC(255, 26, 26, 26); cSub = ARGBC(255, 96, 96, 100); cHover = ARGBC(255, 245, 245, 245); cTrack = ARGBC(255, 150, 150, 154); }
+    if (g_micaPaint) {   /* cards are translucent layers over the Mica backdrop */
+        if (g_uiDark) { cCard = ARGBC(15, 255, 255, 255); cLine = ARGBC(26, 255, 255, 255); cHover = ARGBC(20, 255, 255, 255); }
+        else { cCard = ARGBC(178, 255, 255, 255); cLine = ARGBC(22, 0, 0, 0); cHover = ARGBC(12, 0, 0, 0); }
+    }
+    g_uiHC = UiHC();
+    if (g_uiHC) {   /* system colours only; no tints, every boundary is a solid line */
+        cBg = cSide = cCard = SysArgb(COLOR_WINDOW);
+        cText = cSub = cTrack = SysArgb(COLOR_WINDOWTEXT);
+        cLine = SysArgb(COLOR_WINDOWTEXT);
+        cHover = SysArgb(COLOR_WINDOW);
+    }
 }
 
 static float g_x0, g_cw, g_viewH, g_contentH;
@@ -11372,7 +14187,7 @@ static BOOL RowMatches(const Row *r) {
 
 static void LayoutRows(void) {
     g_nvis = 0;
-    float y = (float)Sc(78) + (HasTabs() ? Sc(50) : 0) - g_scroll;
+    float y = (float)Sc(78) + (HasTabs() ? Sc(50) : 0) - g_scroll + (1.f - g_pgA) * Sc(14);   /* slides up while the page fades in */
     if (g_searching) {
         int lastPage = -1;
         for (int i = 0; i < g_nrow && g_nvis < 410; i++) {
@@ -11397,6 +14212,11 @@ static void LayoutRows(void) {
     g_contentH = y + g_scroll - Sc(78);
 }
 
+static void EngBtnRect(const RectF *a, int k, RectF *o) {   /* 0 上移 1 下移（相连的分段按钮） 2 颜色 3 重命名 4 删除 */
+    float s = (float)Sc(32), g1 = (float)Sc(14), g2 = (float)Sc(6);
+    o->X = k < 2 ? a->X + k * s : a->X + 2 * s + g1 + (k - 2) * (s + g2);
+    o->Y = a->Y; o->Width = s; o->Height = s;
+}
 static void RowRects(Row *r, RectF *a, RectF *b) {
     float xr = g_x0 + g_cw - Sc(16);
     a->X = a->Y = a->Width = a->Height = 0;
@@ -11408,6 +14228,10 @@ static void RowRects(Row *r, RectF *a, RectF *b) {
         b->X = xr - Sc(72); b->Y = r->y + (r->h - Sc(30)) / 2; b->Width = (float)Sc(72); b->Height = (float)Sc(30); break;
     case R_COMBO: a->X = xr - Sc(250); a->Y = r->y + (r->h - Sc(34)) / 2; a->Width = (float)Sc(250); a->Height = (float)Sc(34); break;
     case R_BTN: case R_ITEM: case R_LINK: a->X = g_x0; a->Y = r->y; a->Width = g_cw; a->Height = r->h; break;
+    case R_ENGROW:
+        a->Width = (float)(5 * Sc(32) + Sc(14) + 2 * Sc(6)); a->Height = (float)Sc(32);
+        a->X = xr - a->Width; a->Y = r->y + (r->h - a->Height) / 2;
+        b->X = a->X - Sc(18) - Sc(46); b->Y = r->y + (r->h - Sc(26)) / 2; b->Width = (float)Sc(46); b->Height = (float)Sc(26); break;
     case R_BTN2:
         a->X = xr - Sc(304); a->Y = r->y + (r->h - Sc(34)) / 2; a->Width = (float)Sc(150); a->Height = (float)Sc(34);
         b->X = xr - Sc(150); b->Y = a->Y; b->Width = (float)Sc(150); b->Height = a->Height; break;
@@ -11419,10 +14243,19 @@ static void RowRects(Row *r, RectF *a, RectF *b) {
 static BOOL InRect(const RectF *r, float x, float y) { return x >= r->X && x < r->X + r->Width && y >= r->Y && y < r->Y + r->Height; }
 
 /* ---- painting ---- */
-static void DrawToggle(GpGraphics *g, RectF *a, BOOL on) {
-    FillRR(g, on ? ARGBC(255, 52, 199, 89) : cTrack, a->X, a->Y, a->Width, a->Height, a->Height / 2);
-    float k = a->Height - 6;
-    FillRR(g, ARGBC(255, 255, 255, 255), on ? a->X + a->Width - k - 3 : a->X + 3, a->Y + 3, k, k, k / 2);
+static void DrawToggle(GpGraphics *g, RectF *a, BOOL on, int idx) {
+    float t = on ? 1.f : 0.f;
+    if (idx >= 0 && idx < 620) {
+        if (g_togA[idx] < 0.f) g_togA[idx] = t;   /* first sight: no animation */
+        g_togA[idx] = UiStep(g_togA[idx], t, 70.f);
+        t = g_togA[idx];
+    }
+    float w = (float)Sc(40), h = (float)Sc(20), x = a->X + a->Width - w, y = a->Y + (a->Height - h) / 2.f;
+    ARGB acc = UiAccent();
+    FillRR(g, LerpC(CtrlFill(), acc, t), x, y, w, h, h / 2.f);
+    StrokeRR(g, LerpC(cTrack, acc, t), 1.f, x, y, w, h, h / 2.f);
+    float k = (float)Sc(12), kx = x + Sc(4) + (w - Sc(8) - k) * t;
+    FillRR(g, LerpC(g_uiDark ? ARGBC(255, 200, 200, 204) : ARGBC(255, 90, 90, 94), UiOnAccent(), t), kx, y + (h - k) / 2.f, k, k, k / 2.f);
 }
 static void DrawChevronDown(GpGraphics *g, float x, float y, ARGB c) {
     GpPen *p;
@@ -11452,45 +14285,52 @@ static void PaintRow(GpGraphics *g, HDC dc, int i, int H, BOOL first) {
     RectF a, b;
     RowRects(r, &a, &b);
     BOOL hot = (i == g_rowHot);
-    if (r->type == R_HDR) { DrawTextBox(g, r->label, g_fontBold, g_x0 + 4, r->y + Sc(12), g_cw, Sc(26), cSub, TRUE); return; }
+    if (r->type == R_HDR) { DrawTextBox(g, r->label, g_fontBold, g_x0 + 4, r->y + Sc(12), g_cw, Sc(26), cText, TRUE); return; }
     if (!first && r->type != R_HDR) {
         GpPen *p;
         GdipCreatePen1(cLine, 1, 2, &p);
         GdipDrawLine(g, p, xl, r->y, xr, r->y);
         GdipDeletePen(p);
     }
-    if (hot && (r->type == R_BTN || r->type == R_ITEM || r->type == R_LINK)) FillRR(g, cHover, g_x0 + 3, r->y + 2, g_cw - 6, r->h - 4, 10);
+    if (r->type == R_BTN || r->type == R_ITEM || r->type == R_LINK) {   /* hover plate fades in and out */
+        g_rowHA[i] = UiStep(g_rowHA[i], hot ? 1.f : 0.f, 90.f);
+        if (g_uiHC) { if (hot) StrokeRR(g, UiAccent(), 2.f, g_x0 + 4, r->y + 2, g_cw - 8, r->h - 4, UI_R_NAV); }   /* high contrast: an outline instead of a tint */
+        else if (g_rowHA[i] > 0.01f) FillRR(g, WithA(cHover, g_rowHA[i]), g_x0 + 4, r->y + 2, g_cw - 8, r->h - 4, UI_R_NAV);
+    }
     BOOL note = r->label2 && (r->type == R_TOGGLE || r->type == R_LINK);
-    float ly = r->y + (note ? Sc(8) : 0);
+    float ly = r->y + (note ? Sc(10) : 0);
     float lh = note ? (float)Sc(24) : r->h;
     switch (r->type) {
     case R_TOGGLE: {
         BOOL on = r->v ? *r->v : GetSpecial(r->act);
         DrawTextBox(g, r->label, g_font, xl, ly, g_cw * 0.7f, lh, cText, TRUE);
         if (r->label2) DrawTextBox(g, r->label2, g_font, xl, ly + Sc(22), g_cw * 0.82f, Sc(22), cSub, TRUE);
-        DrawToggle(g, &a, on);
+        DrawToggle(g, &a, on, i);
         break;
     }
     case R_SLIDER: {
         DrawTextBox(g, r->label, g_font, xl, r->y, g_cw * 0.42f, r->h, cText, TRUE);
         float t = (float)(*r->v - r->mn) / (r->mx - r->mn);
         float cy = r->y + r->h / 2;
-        FillRR(g, cTrack, a.X, cy - 2.5f, a.Width, 5, 2.5f);
-        FillRR(g, ARGBC(255, 10, 132, 255), a.X, cy - 2.5f, a.Width * t, 5, 2.5f);
-        float kx = a.X + a.Width * t;
-        FillRR(g, ARGBC(60, 0, 0, 0), kx - 10, cy - 8, 20, 20, 10);
-        FillRR(g, ARGBC(255, 255, 255, 255), kx - 9, cy - 9, 18, 18, 9);
-        StrokeRR(g, ARGBC(70, 120, 120, 130), 1, kx - 9, cy - 9, 18, 18, 9);
+        FillRR(g, cTrack, a.X, cy - 2, a.Width, 4, 2);
+        FillRR(g, UiAccent(), a.X, cy - 2, a.Width * t, 4, 2);
+        float kx = a.X + a.Width * t, kr = hot ? 11.f : 10.f;   /* the thumb swells a little under the pointer */
+        FillRR(g, ARGBC(36, 0, 0, 0), kx - kr, cy - kr + 1, kr * 2, kr * 2, kr);
+        FillRR(g, g_uiDark ? ARGBC(255, 69, 69, 72) : ARGBC(255, 255, 255, 255), kx - kr, cy - kr, kr * 2, kr * 2, kr);
+        StrokeRR(g, cLine, 1, kx - kr, cy - kr, kr * 2, kr * 2, kr);
+        FillRR(g, UiAccent(), kx - kr * 0.55f, cy - kr * 0.55f, kr * 1.1f, kr * 1.1f, kr * 0.55f);
         WCHAR v[32];
         wsprintfW(v, L"%d%s", *r->v, r->suffix ? r->suffix : L"");
-        FillRR(g, g_uiDark ? ARGBC(255, 55, 57, 66) : ARGBC(255, 238, 240, 246), b.X, b.Y, b.Width, b.Height, 8);
+        FillRR(g, CtrlFill(), b.X, b.Y, b.Width, b.Height, UI_R_CTRL);
+        StrokeRR(g, cLine, 1, b.X, b.Y, b.Width, b.Height, UI_R_CTRL);
         DrawCentered(g, v, g_font, b.X, b.Y, b.Width, b.Height, cText);
         break;
     }
     case R_COMBO: {
         DrawTextBox(g, r->label, g_font, xl, r->y, g_cw * 0.45f, r->h, cText, TRUE);
         int cur = *r->v < r->nopts ? *r->v : 0;
-        FillRR(g, g_uiDark ? ARGBC(255, 55, 57, 66) : ARGBC(255, 238, 240, 246), a.X, a.Y, a.Width, a.Height, 9);
+        FillRR(g, hot ? WithA(cHover, 1.f) : CtrlFill(), a.X, a.Y, a.Width, a.Height, UI_R_CTRL);
+        StrokeRR(g, cLine, 1, a.X, a.Y, a.Width, a.Height, UI_R_CTRL);
         DrawTextBox(g, r->opts[cur], g_font, a.X + 12, a.Y, a.Width - 36, a.Height, cText, TRUE);
         DrawChevronDown(g, a.X + a.Width - 16, a.Y + a.Height / 2, cSub);
         break;
@@ -11504,10 +14344,70 @@ static void PaintRow(GpGraphics *g, HDC dc, int i, int H, BOOL first) {
         if (r->label2) DrawTextBox(g, r->label2, g_font, xl, ly + Sc(22), g_cw * 0.82f, Sc(22), cSub, TRUE);
         DrawChevronRight(g, xr - 6, r->y + r->h / 2, cSub);
         break;
+    case R_ENGROW: {
+        BOOL on = r->v2 && *r->v2;
+        int e = r->mn;
+        float k = g_dpi / 96.f, pw = 1.6f * k;
+        DrawTextBox(g, r->label, g_font, xl, r->y + Sc(10), b.X - Sc(16) - xl, (float)Sc(24), on ? cText : cSub, TRUE);
+        if (r->label2) DrawTextBox(g, r->label2, g_font, xl, r->y + Sc(32), b.X - Sc(16) - xl, (float)Sc(22), cSub, TRUE);
+        DrawToggle(g, &b, on, i);
+        RectF bu, bd, bc, br, bx;
+        EngBtnRect(&a, 0, &bu); EngBtnRect(&a, 1, &bd); EngBtnRect(&a, 2, &bc); EngBtnRect(&a, 3, &br); EngBtnRect(&a, 4, &bx);
+        BOOL canUp = e > 0, canDn = e + 1 < g_neng;
+        float rr = (float)Sc(8), in = (float)Sc(2);
+        ARGB fillN = CtrlFill(), fillH = WithA(cHover, 1.f), dis = WithA(cSub, 0.4f), red = ARGBC(255, 224, 72, 72);
+        /* 上移 / 下移：一个相连的分段按钮，两个箭头自成一体 */
+        FillRR(g, fillN, bu.X, bu.Y, bu.Width + bd.Width, bu.Height, rr);
+        if (hot && g_hotPart == 7 && canUp) FillRR(g, fillH, bu.X + in, bu.Y + in, bu.Width - 2 * in, bu.Height - 2 * in, rr - 2);
+        if (hot && g_hotPart == 8 && canDn) FillRR(g, fillH, bd.X + in, bd.Y + in, bd.Width - 2 * in, bd.Height - 2 * in, rr - 2);
+        StrokeRR(g, cLine, 1, bu.X, bu.Y, bu.Width + bd.Width, bu.Height, rr);
+        /* 颜色 / 重命名 / 删除 */
+        FillRR(g, (hot && g_hotPart == 9) ? fillH : fillN, bc.X, bc.Y, bc.Width, bc.Height, rr); StrokeRR(g, cLine, 1, bc.X, bc.Y, bc.Width, bc.Height, rr);
+        FillRR(g, (hot && g_hotPart == 10) ? fillH : fillN, br.X, br.Y, br.Width, br.Height, rr); StrokeRR(g, cLine, 1, br.X, br.Y, br.Width, br.Height, rr);
+        FillRR(g, (hot && g_hotPart == 11) ? ARGBC(255, g_uiDark ? 84 : 253, g_uiDark ? 44 : 232, g_uiDark ? 46 : 232) : fillN, bx.X, bx.Y, bx.Width, bx.Height, rr);
+        StrokeRR(g, (hot && g_hotPart == 11) ? red : cLine, 1, bx.X, bx.Y, bx.Width, bx.Height, rr);
+        {
+            GpPen *pn;
+            float my = bu.Y + bu.Height * .5f, s4 = 4.5f * k;   /* 箭头：^ 与 v */
+            pn = MiPen(canUp ? cText : dis, pw);
+            if (pn) { float cx = bu.X + bu.Width * .5f; GdipDrawLine(g, pn, cx - s4, my + s4 * .5f, cx, my - s4 * .5f); GdipDrawLine(g, pn, cx, my - s4 * .5f, cx + s4, my + s4 * .5f); GdipDeletePen(pn); }
+            pn = MiPen(canDn ? cText : dis, pw);
+            if (pn) { float cx = bd.X + bd.Width * .5f; GdipDrawLine(g, pn, cx - s4, my - s4 * .5f, cx, my + s4 * .5f); GdipDrawLine(g, pn, cx, my + s4 * .5f, cx + s4, my - s4 * .5f); GdipDeletePen(pn); }
+            /* 颜色：直接用引擎当前颜色画一个实心圆点，一眼就是“颜色” */
+            {
+                ARGB sw = (r->v && *(DWORD *)r->v) ? (ARGB)(0xFF000000u | *(DWORD *)r->v) : UiAccent();
+                float d = 16.f * k, cx = bc.X + bc.Width * .5f, cy = bc.Y + bc.Height * .5f;
+                FillRR(g, sw, cx - d / 2, cy - d / 2, d, d, d / 2);
+                StrokeRR(g, ARGBC(90, 128, 128, 128), 1.f, cx - d / 2, cy - d / 2, d, d, d / 2);
+            }
+            /* 重命名：铅笔轮廓 */
+            pn = MiPen(cText, pw);
+            if (pn) {
+                static const float pen[6][2] = { { 5, -7 }, { 8, -4 }, { -3, 7 }, { -7, 8 }, { -6, 4 }, { 5, -7 } };
+                float cx = br.X + br.Width * .5f, cy = br.Y + br.Height * .5f;
+                for (int q = 0; q < 5; q++) GdipDrawLine(g, pn, cx + pen[q][0] * k, cy + pen[q][1] * k, cx + pen[q + 1][0] * k, cy + pen[q + 1][1] * k);
+                GdipDrawLine(g, pn, cx + 2 * k, cy - 4 * k, cx - 4 * k, cy + 2 * k);   /* 笔身分隔线 */
+                GdipDeletePen(pn);
+            }
+            /* 删除：垃圾桶 */
+            pn = MiPen(red, pw);
+            if (pn) {
+                static const float tr[][4] = { { -7, -4, 7, -4 }, { -2.5f, -4, -2.5f, -6.5f }, { -2.5f, -6.5f, 2.5f, -6.5f }, { 2.5f, -6.5f, 2.5f, -4 },
+                                               { -5, -4, -4, 7 }, { -4, 7, 4, 7 }, { 4, 7, 5, -4 }, { -1.5f, -1, -1.5f, 4.5f }, { 1.5f, -1, 1.5f, 4.5f } };
+                float cx = bx.X + bx.Width * .5f, cy = bx.Y + bx.Height * .5f;
+                for (int q = 0; q < 9; q++) GdipDrawLine(g, pn, cx + tr[q][0] * k, cy + tr[q][1] * k, cx + tr[q][2] * k, cy + tr[q][3] * k);
+                GdipDeletePen(pn);
+            }
+            pn = MiPen(cLine, 1.f);   /* 分段按钮中间的分隔线 */
+            if (pn) { GdipDrawLine(g, pn, bd.X, bu.Y + Sc(8), bd.X, bu.Y + bu.Height - Sc(8)); GdipDeletePen(pn); }
+        }
+        break;
+    }
     case R_BTN2:
-        FillRR(g, ARGBC(255, 10, 132, 255), a.X, a.Y, a.Width, a.Height, 9);
-        DrawCentered(g, r->label, g_font, a.X, a.Y, a.Width, a.Height, ARGBC(255, 255, 255, 255));
-        FillRR(g, g_uiDark ? ARGBC(255, 62, 64, 74) : ARGBC(255, 232, 235, 243), b.X, b.Y, b.Width, b.Height, 9);
+        FillRR(g, UiAccent(), a.X, a.Y, a.Width, a.Height, UI_R_CTRL);
+        DrawCentered(g, r->label, g_font, a.X, a.Y, a.Width, a.Height, UiOnAccent());
+        FillRR(g, CtrlFill(), b.X, b.Y, b.Width, b.Height, UI_R_CTRL);
+        StrokeRR(g, cLine, 1, b.X, b.Y, b.Width, b.Height, UI_R_CTRL);
         DrawCentered(g, r->label2, g_font, b.X, b.Y, b.Width, b.Height, cText);
         break;
     case R_COLOR: {
@@ -11518,8 +14418,8 @@ static void PaintRow(GpGraphics *g, HDC dc, int i, int H, BOOL first) {
             float sx = floorf(a.X), sy = floorf(a.Y), sw = floorf(a.Width), sh = floorf(a.Height);
             GdipSetSmoothingMode(g, 5);   /* 8x4 anti-aliasing + pixel-snapped rect: clean rounded corners */
             GdipSetPixelOffsetMode(g, 2);
-            FillRR(g, c >= 0 ? ARGBC(255, GetRValue(c), GetGValue(c), GetBValue(c)) : cTrack, sx, sy, sw, sh, 9);
-            StrokeRR(g, cLine, 1.f, sx, sy, sw, sh, 9);
+            FillRR(g, c >= 0 ? ARGBC(255, GetRValue(c), GetGValue(c), GetBValue(c)) : cTrack, sx, sy, sw, sh, UI_R_CTRL);
+            StrokeRR(g, cLine, 1.f, sx, sy, sw, sh, UI_R_CTRL);
             GdipSetSmoothingMode(g, 4);
             GdipSetPixelOffsetMode(g, 4);
         }
@@ -11547,7 +14447,7 @@ static void PaintRow(GpGraphics *g, HDC dc, int i, int H, BOOL first) {
         } else {
             RectF tr = { xl, r->y + Sc(6), g_cw - Sc(36), r->h - Sc(8) };
             GpBrush *br;
-            GdipCreateSolidFill(g_updNew && !lstrcmpW(r->label, L"UPDATE") ? ARGBC(255, 10, 132, 255) : cSub, &br);
+            GdipCreateSolidFill(g_updNew && !lstrcmpW(r->label, L"UPDATE") ? UiAccent() : cSub, &br);
             GdipDrawString(g, !lstrcmpW(r->label, L"UPDATE") ? (g_updText[0] ? g_updText : L"点击“检查更新”获取 GitHub 上的最新版本信息。") : r->label, -1, g_font, &tr, g_fmtW, br);
             GdipDeleteBrush(br);
         }
@@ -11593,27 +14493,46 @@ static void PaintRow(GpGraphics *g, HDC dc, int i, int H, BOOL first) {
 
 static void PaintSettings(HDC dc, int W, int H) {
     UiColors();
+    {   /* frame clock for the eased controls and the page-switch transition */
+        DWORD now = GetTickCount();
+        g_uiDt = g_uiTick ? (float)(now - g_uiTick) : 16.f;
+        if (g_uiDt > 50.f) g_uiDt = 50.f;
+        if (g_uiDt < 1.f) g_uiDt = 1.f;
+        g_uiTick = now;
+        g_uiBusy = FALSE;
+        if (g_pgA < 1.f) {
+            float t = (float)(now - g_pgT0) / 240.f;
+            if (t >= 1.f) g_pgA = 1.f; else { float q = 1.f - t; g_pgA = 1.f - q * q * q; }   /* ease-out cubic */
+        }
+    }
+    BOOL mica = g_micaPaint;   /* back buffer is a 32-bit premultiplied DIB: transparent pixels show the Mica backdrop */
     GpGraphics *g = NULL;
-    GdipCreateFromHDC(dc, &g);
-    if (!g) return;
+    GpBitmap *mb = NULL;
+    if (mica) { if (GdipCreateBitmapFromScan0(W, H, W * 4, PXF_PARGB, g_sbits, &mb) == 0) GdipGetImageGraphicsContext(mb, &g); }
+    else GdipCreateFromHDC(dc, &g);
+    if (!g) { if (mb) GdipDisposeImage(mb); return; }
     SetupG(g);
-    if (cfg.uiFrost && g_setFrost.gp) {
-        FrostSnapPaint(g, &g_setFrost, 0, 0, (float)W, (float)H, 0.f, 1.f);
-        int r0 = (cBg >> 16) & 255, g0 = (cBg >> 8) & 255, b0 = cBg & 255;
-        FillRR(g, ARGBC(200, r0, g0, b0), 0, 0, (float)W, (float)H, 0.f);   /* translucent tint over the blur */
-    } else GdipGraphicsClear(g, cBg);
-    float sbw = (float)Sc(SBW);
-    g_x0 = sbw + Sc(30);
-    g_cw = W - g_x0 - Sc(30);
+    GdipSetSmoothingMode(g, 5);   /* higher-quality 8x4 antialiasing for settings controls and vector glyphs */
+    if (mica) GdipGraphicsClear(g, 0);
+    else GdipGraphicsClear(g, cBg);   /* 2.2.x: 设置窗口只保留云母（Mica）背景，删除旧的磨砂模糊背景 */
+    float sbTarget = (float)Sc(g_sidebarCollapsed ? SBW_COMPACT : SBW);
+    if (g_sidebarAnimW < 0.f) g_sidebarAnimW = sbTarget;
+    g_sidebarAnimW = UiStep(g_sidebarAnimW, sbTarget, 145.f);
+    float sbw = g_sidebarAnimW;
+    float sidebarTextT = (sbw - (float)Sc(SBW_COMPACT)) / (float)Sc(SBW - SBW_COMPACT);
+    if (sidebarTextT < 0.f) sidebarTextT = 0.f; if (sidebarTextT > 1.f) sidebarTextT = 1.f;
+    g_x0 = sbw + Sc(UI_PAD);
+    g_cw = W - g_x0 - Sc(UI_PAD);
     g_viewH = (float)H - Sc(78);
     LayoutRows();
+    if (mica) GdipSetClipRect(g, sbw, (REAL)(HasTabs() ? Sc(120) : Sc(66)), W - sbw, (REAL)(H - (HasTabs() ? Sc(120) : Sc(66))), 0);   /* rows scroll under the header: clip instead of painting over it */
     /* cards: consecutive non-header rows */
     for (int i = 0; i < g_nvis;) {
         if (g_vis[i].row < 0 || g_row[g_vis[i].row].type == R_HDR) { i++; continue; }
         int j = i;
         while (j + 1 < g_nvis && g_vis[j + 1].row >= 0 && g_row[g_vis[j + 1].row].type != R_HDR) j++;
         float y0 = g_row[g_vis[i].row].y, y1 = g_row[g_vis[j].row].y + g_row[g_vis[j].row].h;
-        if (y1 > Sc(66) && y0 < H) { FillRR(g, cCard, g_x0, y0, g_cw, y1 - y0, 14); StrokeRR(g, cLine, 1, g_x0, y0, g_cw, y1 - y0, 14); }
+        if (y1 > Sc(66) && y0 < H) { FillRR(g, cCard, g_x0, y0, g_cw, y1 - y0, UI_R_CARD); StrokeRR(g, cLine, 1, g_x0, y0, g_cw, y1 - y0, UI_R_CARD); }
         i = j + 1;
     }
     float cy = (float)Sc(78) - g_scroll;
@@ -11632,36 +14551,66 @@ static void PaintSettings(HDC dc, int W, int H) {
         BOOL first = (k == 0) || g_vis[k - 1].row < 0 || g_row[g_vis[k - 1].row].type == R_HDR;
         PaintRow(g, dc, g_vis[k].row, H, first);
     }
+    if (mica) GdipResetClip(g);
+    if (g_pgA < 1.f) { if (!mica) FillRR(g, WithA(cBg, (1.f - g_pgA) * 0.92f), sbw, (float)Sc(66), W - sbw, (float)(H - Sc(66)), 0.f); g_uiBusy = TRUE; }   /* content fades in (Mica: slides only) */
     /* top strip, sidebar, titles, scrollbar are painted over the (clipped) rows */
-    GpBrush *bb;
-    GdipCreateSolidFill(cBg, &bb);
-    GdipFillRectangle(g, bb, sbw, 0, W - sbw, (REAL)(HasTabs() ? Sc(120) : Sc(66)));
-    GdipDeleteBrush(bb);
-    GdipCreateSolidFill(cSide, &bb);
-    GdipFillRectangle(g, bb, 0, 0, sbw, (REAL)H);
-    GdipDeleteBrush(bb);
+    if (!mica) {
+        GpBrush *bb;
+        GdipCreateSolidFill(cBg, &bb);
+        GdipFillRectangle(g, bb, sbw, 0, W - sbw, (REAL)(HasTabs() ? Sc(120) : Sc(66)));
+        GdipDeleteBrush(bb);
+        GdipCreateSolidFill(cSide, &bb);
+        GdipFillRectangle(g, bb, 0, 0, sbw, (REAL)H);
+        GdipDeleteBrush(bb);
+    }
     {
         GpPen *p;
         GdipCreatePen1(cLine, 1, 2, &p);
         GdipDrawLine(g, p, sbw, 0, sbw, (REAL)H);
         GdipDeletePen(p);
     }
-    DrawTextBox(g, L"MiniDock", g_fontTitle, (float)Sc(24), (float)Sc(18), sbw - Sc(30), (float)Sc(44), cText, TRUE);
-    int top = ParentOf(g_page);
-    for (int i = 0; i < NENT; i++) {
-        float iy = (float)(Sc(78) + i * Sc(42)), ix = (float)Sc(12), iw = sbw - Sc(24), ih = (float)Sc(36);
-        BOOL sel = (g_ent[i] == top) && !g_searching;
-        if (sel) FillRR(g, ARGBC(255, 10, 132, 255), ix, iy, iw, ih, 10);
-        else if (i == g_sbHot) FillRR(g, g_uiDark ? ARGBC(255, 48, 50, 58) : ARGBC(255, 222, 226, 237), ix, iy, iw, ih, 10);
-        DrawTabIcon(g, i, ix + Sc(8), iy + Sc(9), Sc(16), sel ? ARGBC(255, 255, 255, 255) : cSub);
-        DrawTextBox(g, g_pageName[g_ent[i]], g_font, ix + Sc(32), iy, iw - Sc(32), ih, sel ? ARGBC(255, 255, 255, 255) : cText, TRUE);
+    /* Sidebar toggle: expanded = back/chevron, compact = three equal hamburger strokes. */
+    if (g_sidebarCollapsed) {
+        GpPen *hp = NULL;
+        GdipCreatePen1(cText, (REAL)Sc(2), 2, &hp);
+        if (hp) {
+            float hx = sbw * 0.5f, hy = (float)Sc(30), hw = (float)Sc(18);
+            GdipDrawLine(g, hp, hx - hw * .5f, hy - Sc(7), hx + hw * .5f, hy - Sc(7));
+            GdipDrawLine(g, hp, hx - hw * .5f, hy, hx + hw * .5f, hy);
+            GdipDrawLine(g, hp, hx - hw * .5f, hy + Sc(7), hx + hw * .5f, hy + Sc(7));
+            GdipDeletePen(hp);
+        }
+    } else {
+        DrawChevronLeft(g, (float)Sc(29), (float)Sc(30), cText);
+        DrawTextBox(g, L"MiniDock", g_fontTitle, (float)Sc(50), (float)Sc(18), sbw - Sc(58), (float)Sc(44), cText, TRUE);
     }
-    DrawTextBox(g, L"v" APPVER, g_font, (float)Sc(24), (float)(H - Sc(40)), sbw - Sc(30), (float)Sc(24), cSub, TRUE);
+    int top = ParentOf(g_page);
+    float pillT = -1.f;
+    for (int i = 0; i < NENT; i++) {
+        float iy = (float)(Sc(78) + i * Sc(44)), ix = (float)Sc(12), iw = sbw - Sc(24), ih = (float)Sc(40);
+        BOOL sel = (g_ent[i] == top) && !g_searching;
+        g_navHA[i] = UiStep(g_navHA[i], sel ? 1.f : (i == g_sbHot ? 0.65f : 0.f), 90.f);   /* hover / selection fade */
+        BOOL hcSel = g_uiHC && sel;   /* high contrast: selection is an inverted block, no pill */
+        if (hcSel) FillRR(g, UiAccent(), ix, iy, iw, ih, UI_R_NAV);
+        else if (g_navHA[i] > 0.01f) FillRR(g, WithA(g_uiDark ? ARGBC(255, 255, 255, 255) : ARGBC(255, 0, 0, 0), g_navHA[i] * (g_uiDark ? 0.09f : 0.07f)), ix, iy, iw, ih, UI_R_NAV);
+        if (sel && !g_uiHC) pillT = iy + (ih - Sc(16)) / 2.f;
+        float compactX = ix + (iw - Sc(16)) * 0.5f;
+        float iconX = compactX + (ix + Sc(12) - compactX) * sidebarTextT;
+        DrawTabIcon(g, i, iconX, iy + Sc(12), Sc(16), hcSel ? UiOnAccent() : (sel ? UiAccent() : cSub));
+        if (sidebarTextT > .01f) DrawTextBox(g, g_pageName[g_ent[i]], g_font, ix + Sc(38), iy, iw - Sc(38), ih, WithA(hcSel ? UiOnAccent() : cText, sidebarTextT), TRUE);
+    }
+    if (pillT >= 0.f) {   /* the accent pill glides from the old item to the new one */
+        if (g_navPillY < 0.f) g_navPillY = pillT;
+        g_navPillY += (pillT - g_navPillY) * (1.f - expf(-g_uiDt / 80.f));
+        if (fabsf(pillT - g_navPillY) < 0.4f) g_navPillY = pillT; else g_uiBusy = TRUE;
+        FillRR(g, UiAccent(), (float)Sc(12) + 1.f, g_navPillY, 3.f, (float)Sc(16), 1.5f);
+    } else g_navPillY = -1.f;
+    if (sidebarTextT > .01f) DrawTextBox(g, L"v" APPVER, g_font, (float)Sc(24), (float)(H - Sc(40)), sbw - Sc(30), (float)Sc(24), WithA(cSub, sidebarTextT), TRUE);
     /* title (with a back arrow on sub pages) */
     g_backRc.left = g_backRc.right = g_backRc.top = g_backRc.bottom = 0;
     if (g_searching) DrawTextBox(g, L"搜索结果", g_fontTitle, g_x0, (float)Sc(18), g_cw * 0.5f, (float)Sc(44), cText, TRUE);
     else if (g_page >= SUBBASE && g_page != 21 && g_page != 30) {
-        DrawChevronLeft(g, g_x0 + 8, (float)Sc(40), ARGBC(255, 10, 132, 255));
+        DrawChevronLeft(g, g_x0 + 8, (float)Sc(40), UiAccent());
         WCHAR t[100];
         wsprintfW(t, L"%s  ›  %s", g_pageName[top], SubName(g_page));
         DrawTextBox(g, t, g_fontTitle, g_x0 + Sc(24), (float)Sc(18), g_cw * 0.62f, (float)Sc(44), cText, TRUE);
@@ -11669,39 +14618,64 @@ static void PaintSettings(HDC dc, int W, int H) {
     } else {
         float chip = (float)Sc(30);
         FillRR(g, g_uiDark ? ARGBC(255, 42, 44, 52) : ARGBC(255, 235, 238, 246), g_x0, (float)Sc(24), chip, chip, 9);
-        DrawTabIcon(g, EntIndex(ParentOf(g_page)), g_x0 + Sc(7), (float)Sc(31), Sc(16), g_uiDark ? cText : ARGBC(255, 10, 132, 255));
+        DrawTabIcon(g, EntIndex(ParentOf(g_page)), g_x0 + Sc(7), (float)Sc(31), Sc(16), g_uiDark ? cText : UiAccent());
         DrawTextBox(g, g_pageName[ParentOf(g_page)], g_fontTitle, g_x0 + chip + Sc(10), (float)Sc(18), g_cw * 0.5f, (float)Sc(44), cText, TRUE);
     }
-    if (HasTabs()) {   /* two wide rounded tabs: Dock bar / icons */
-        float tw = (g_cw - Sc(12)) / 2, ty0 = (float)Sc(70), th0 = (float)Sc(42);
-        BOOL sbGroup = (g_page == 4 || g_page == 30);
-        const WCHAR *tn[2];
-        tn[0] = sbGroup ? L"小组件设置" : L"Dock栏个性化";
-        tn[1] = sbGroup ? L"状态栏设置" : L"图标个性化";
-        for (int t = 0; t < 2; t++) {
-            float tx0 = g_x0 + t * (tw + Sc(12));
-            BOOL on = sbGroup ? (g_page == (t == 0 ? 4 : 30)) : (g_page == (t == 0 ? 1 : 21));
-            FillRR(g, on ? ARGBC(255, 10, 132, 255) : cCard, tx0, ty0, tw, th0, 14);
-            if (!on) StrokeRR(g, cLine, 1, tx0, ty0, tw, th0, 14);
-            DrawCentered(g, tn[t], g_font, tx0, ty0, tw, th0, on ? ARGBC(255, 255, 255, 255) : cText);
+    if (HasTabs()) {
+        float ty0 = (float)Sc(70), th0 = (float)Sc(42);
+        if (g_page == 3 || g_page == 31 || g_page == 32) {
+            float gap = (float)Sc(8), tw = (g_cw - gap * 2.f) / 3.f;
+            const WCHAR *tn[3] = { L"悬停与窗口缩放", L"启动台", L"其他交互" };
+            int pages[3] = { 3, 31, 32 };
+            for (int t = 0; t < 3; t++) {
+                float tx0 = g_x0 + t * (tw + gap); BOOL on = g_page == pages[t];
+                FillRR(g, on ? UiAccent() : cCard, tx0, ty0, tw, th0, 12);
+                if (!on) StrokeRR(g, cLine, 1, tx0, ty0, tw, th0, 12);
+                DrawCentered(g, tn[t], g_font, tx0, ty0, tw, th0, on ? ARGBC(255, 255, 255, 255) : cText);
+            }
+        } else {
+            float tw = (g_cw - Sc(12)) / 2;
+            BOOL sbGroup = (g_page == 4 || g_page == 30);
+            const WCHAR *tn[2];
+            tn[0] = sbGroup ? L"小组件设置" : L"Dock栏个性化";
+            tn[1] = sbGroup ? L"状态栏设置" : L"图标个性化";
+            for (int t = 0; t < 2; t++) {
+                float tx0 = g_x0 + t * (tw + Sc(12));
+                BOOL on = sbGroup ? (g_page == (t == 0 ? 4 : 30)) : (g_page == (t == 0 ? 1 : 21));
+                FillRR(g, on ? UiAccent() : cCard, tx0, ty0, tw, th0, 14);
+                if (!on) StrokeRR(g, cLine, 1, tx0, ty0, tw, th0, 14);
+                DrawCentered(g, tn[t], g_font, tx0, ty0, tw, th0, on ? ARGBC(255, 255, 255, 255) : cText);
+            }
         }
     }
     /* search box background */
     {
         float sx = g_x0 + g_cw - Sc(230), sy = (float)Sc(22);
-        FillRR(g, g_uiDark ? ARGBC(255, 52, 54, 62) : ARGBC(255, 232, 235, 243), sx, sy, (float)Sc(230), (float)Sc(32), 10);
+        FillRR(g, CtrlFill(), sx, sy, (float)Sc(230), (float)Sc(32), 10);
         GpPen *p;
         GdipCreatePen1(cSub, 2.2f, 2, &p);
         float lens = (float)Sc(13), lx = sx + (float)Sc(11), ly = sy + ((float)Sc(32) - lens) / 2.f;
         GdipDrawEllipse(g, p, lx, ly, lens, lens);      /* lens, exactly centred in the box at every DPI */
         GdipDrawLine(g, p, lx + lens * 0.72f, ly + lens * 0.72f, lx + lens * 1.18f, ly + lens * 1.18f);
         GdipDeletePen(p);
+        {   /* 文本 / 占位符 / 光标：和背景同一层绘制，不会再有叠加色块 */
+            float tx = sx + (float)Sc(30), tw = (float)Sc(230) - Sc(36);
+            BOOL has = g_q[0] != 0;
+            DrawTextBox(g, has ? g_q : L"请输入文字", g_font, tx, sy, tw, (float)Sc(32), has ? cText : cSub, TRUE);
+            if (g_searchFocus) {
+                float cxp = tx + TextWidth(g, g_q, g_font) + 1.f;
+                if (cxp > tx + tw) cxp = tx + tw;
+                FillRR(g, cText, cxp, sy + Sc(9), 1.4f, (float)Sc(14), 0.f);
+            }
+        }
     }
+    if (g_uiBusy) SetTimer(g_hset, 2, 15, NULL); else { KillTimer(g_hset, 2); g_uiTick = 0; }
     if (g_contentH > g_viewH) {
         float th = g_viewH * g_viewH / g_contentH, ty = Sc(78) + (g_viewH - th) * g_scroll / (g_contentH - g_viewH + Sc(24));
         FillRR(g, g_uiDark ? ARGBC(120, 255, 255, 255) : ARGBC(110, 0, 0, 0), W - 9.f, ty, 4, th, 2);
     }
     GdipDeleteGraphics(g);
+    if (mb) GdipDisposeImage(mb);
 }
 
 
@@ -11719,6 +14693,12 @@ static int RowHit(float x, float y, int *part) {
         *part = 0;
         if (r->type == R_SLIDER) { if (InRect(&b, x, y)) *part = 3; else if (x >= a.X - 10 && x <= a.X + a.Width + 10) *part = 2; }
         else if (r->type == R_TOGGLE) *part = (InRect(&a, x, y) || x > g_x0 + g_cw * 0.5f) ? 1 : 0;
+        else if (r->type == R_ENGROW) {
+            RectF tb = b;
+            for (int k = 0; k < 5; k++) { RectF o; EngBtnRect(&a, k, &o); if (InRect(&o, x, y)) *part = 7 + k; }
+            tb.X -= Sc(8); tb.Width += Sc(16); tb.Y -= Sc(6); tb.Height += Sc(12);
+            if (!*part && InRect(&tb, x, y)) *part = 1;
+        }
         else if (r->type == R_BTN2) { if (InRect(&a, x, y)) *part = 5; else if (InRect(&b, x, y)) *part = 6; }
         else if (r->type == R_COLOR) { if (InRect(&a, x, y)) *part = 7; else if (InRect(&b, x, y)) *part = 8; }
         else *part = 1;
@@ -11949,15 +14929,16 @@ static const WCHAR *VkName(int vk, WCHAR *buf) {
     wsprintfW(buf, L"VK %d", vk);
     return buf;
 }
-static void HkText(WCHAR *out, int n) {
+static void HkTextOf(int mods, int vk, WCHAR *out, int n) {
     WCHAR kb[16];
     out[0] = 0;
-    if (cfg.hkMods & MOD_CONTROL) lstrcatW(out, L"Ctrl + ");
-    if (cfg.hkMods & MOD_ALT) lstrcatW(out, L"Alt + ");
-    if (cfg.hkMods & MOD_SHIFT) lstrcatW(out, L"Shift + ");
-    if (cfg.hkMods & MOD_WIN) lstrcatW(out, L"Win + ");
-    lstrcatW(out, VkName(cfg.hkVk, kb));
+    if (mods & MOD_CONTROL) lstrcatW(out, L"Ctrl + ");
+    if (mods & MOD_ALT) lstrcatW(out, L"Alt + ");
+    if (mods & MOD_SHIFT) lstrcatW(out, L"Shift + ");
+    if (mods & MOD_WIN) lstrcatW(out, L"Win + ");
+    lstrcatW(out, VkName(vk, kb));
 }
+static void HkText(WCHAR *out, int n) { HkTextOf(cfg.hkMods, cfg.hkVk, out, n); }
 static LRESULT CALLBACK HkProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     HkCtx *c = (HkCtx *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (!c) return DefWindowProcW(h, m, w, l);
@@ -11980,7 +14961,7 @@ static LRESULT CALLBACK HkProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
-static void CaptureHotkey(HWND owner) {
+static void CaptureHotkeyEx(HWND owner, int which) {
     static BOOL reg;
     if (!reg) {
         WNDCLASSW wc;
@@ -11992,7 +14973,7 @@ static void CaptureHotkey(HWND owner) {
     HkCtx c;
     ZeroMemory(&c, sizeof c);
     int W = Sc(420), H = Sc(120);
-    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"MiniDockHotkey", L"设置显示 / 隐藏快捷键",
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"MiniDockHotkey", which ? L"设置小启动台快捷键" : L"设置显示 / 隐藏快捷键",
                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, (g_mi.rcWork.left + g_mi.rcWork.right - W) / 2,
                              (g_mi.rcWork.top + g_mi.rcWork.bottom - H) / 2, W, H, owner, NULL, g_inst, &c);
     if (!h) return;
@@ -12005,17 +14986,50 @@ static void CaptureHotkey(HWND owner) {
     MSG msg;
     while (!c.done && GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     if (c.ok && c.vk) {
-        cfg.hkMods = c.mods;
-        cfg.hkVk = c.vk;
+        if (c.mods == (which ? cfg.hkMods : cfg.lpHkMods) && c.vk == (which ? cfg.hkVk : cfg.lpHkVk)) {   /* both shortcuts on one chord cannot work */
+            MessageBoxW(owner, L"这个快捷键已被 Dock 或小启动台的另一个快捷键占用，请换一个。", L"MiniDock", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        if (which) { cfg.lpHkMods = c.mods; cfg.lpHkVk = c.vk; }
+        else { cfg.hkMods = c.mods; cfg.hkVk = c.vk; }
         EnsureHotkey();
         ScheduleSave();
         Kick();
     }
 }
+static void CaptureHotkey(HWND owner) { CaptureHotkeyEx(owner, 0); }
+
+static void ResetCurrentPage(HWND h, int page) {
+    WCHAR msg[180];
+    wsprintfW(msg, L"确定将“%s”页面的设置恢复为首次安装时的默认值吗？\n\n其他页面、Dock 图标、应用组和启动台数据不会受到影响。", page >= SUBBASE ? SubName(page) : g_pageName[page < NPAGE ? page : 0]);
+    if (MessageBoxW(h, msg, L"恢复本页默认设置", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    int changed = 0;
+    for (int i = 0; i < g_nrow; i++) {
+        Row *r = &g_row[i];
+        if (r->page != page || !r->v) continue;
+        ptrdiff_t off = (BYTE *)r->v - (BYTE *)&cfg;
+        if (off < 0 || off + (ptrdiff_t)sizeof(int) > (ptrdiff_t)sizeof(Cfg)) continue;
+        *r->v = *(int *)((BYTE *)&g_defaultCfg + off);
+        changed++;
+    }
+    if (!changed) {
+        MessageBoxW(h, L"此页面没有可重置的配置项。", L"MiniDock", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    ApplySettings();
+    ReloadAllIcons();
+    BuildRows();
+    SettingsRedraw();
+}
 
 static void DoAct(HWND h, int act) {
-    if (act >= A_PEXP && act < A_PEXP + 10) { int t = act - A_PEXP; WCHAR n[64]; wsprintfW(n, L"MiniDock-%s.mdset", g_pageName[t]); ExportScope(h, &t, 1, n); return; }
-    if (act >= A_PIMP && act < A_PIMP + 10) { int t = act - A_PIMP; ImportScope(h, &t, 1); return; }
+    if (act >= A_PRESET && act < A_PRESET + 100) { ResetCurrentPage(h, act - A_PRESET); return; }
+    if (act >= A_PEXP && act < A_PEXP + 100) {
+        int t = act - A_PEXP, scope = ParentOf(t); WCHAR n[96];
+        const WCHAR *nm = t >= SUBBASE ? SubName(t) : (t < NPAGE ? g_pageName[t] : L"设置");
+        wsprintfW(n, L"MiniDock-%s.mdset", nm); ExportScope(h, &scope, 1, n); return;
+    }
+    if (act >= A_PIMP && act < A_PIMP + 100) { int t = ParentOf(act - A_PIMP); ImportScope(h, &t, 1); return; }
     switch (act) {
     case A_ADDURL: DoAddUrl(h); break;
     case A_ADDFILE: DoAddFile(h); break;
@@ -12041,13 +15055,30 @@ static void DoAct(HWND h, int act) {
     case A_OPENDIR: ShellExecuteW(NULL, L"open", g_dir, NULL, NULL, SW_SHOWNORMAL); break;
     case A_LOGEXPORT: LogExport(h); break;
     case A_LOGCLEAR: LogClear(h); break;
+    case A_TASKBARSET: ShellExecuteW(NULL, L"open", L"ms-settings:taskbar", NULL, NULL, SW_SHOWNORMAL); break;
+    case A_DISPSET: ShellExecuteW(NULL, L"open", L"ms-settings:display", NULL, NULL, SW_SHOWNORMAL); break;
+    case A_ENG1: SwitchPage(34); break;
+    case A_ENGADD: {
+        WCHAR nm[40] = L"", url[512] = L"";
+        if (InputBox(g_hset, L"添加搜索引擎", L"名称：", nm, 40, NULL, NULL, 0) && nm[0]) {
+            if (InputBox(g_hset, L"添加搜索引擎", L"网址（用 %s 表示搜索词）：", url, 512, NULL, NULL, 0) && url[0] && g_neng < MAX_ENG) {
+                SrchEng *e = &g_eng[g_neng++];
+                lstrcpynW(e->name, nm, 40);
+                lstrcpynW(e->url, url, 512);
+                e->color = 0xFF3A6EA5; e->on = 1; e->browser = 0;
+                SrchEngSave();
+                BuildRows();
+            }
+        }
+        SettingsRedraw();
+    } break;
+
+    case A_ENG2: SwitchPage(35); break;
     case A_OPENNOTE: ShowNote(); break;
     case A_LPRESET: { WCHAR lf[MAX_PATH]; PathCombineW(lf, g_dir, L"launchpad.dat"); DeleteFileW(lf); } break;
     case A_CHECKUPD: StartUpdateCheck(FALSE); SettingsRedraw(); break;
-    case A_DOWNUPD: StartUpdateDownload(); SettingsRedraw(); break;
-    case A_APPLYUPD: ApplyUpdate(); break;
     case A_OPENREPO: ShellExecuteW(NULL, L"open", GH_REPO, NULL, NULL, SW_SHOWNORMAL); break;
-    case A_OPENUPD: ShellExecuteW(NULL, L"open", GH_REPO L"/releases", NULL, NULL, SW_SHOWNORMAL); break;
+    case A_OPENUPD: ShellExecuteW(NULL, L"open", g_updUrl[0] ? g_updUrl : GH_REPO L"/releases", NULL, NULL, SW_SHOWNORMAL); break;
     case A_LOCCHANGE: {
         BROWSEINFOW b;
         ZeroMemory(&b, sizeof b);
@@ -12071,10 +15102,8 @@ static void DoAct(HWND h, int act) {
         ApplySettings();
         break;
     case A_HKEDIT: CaptureHotkey(h); BuildRows(); if (g_hset) InvalidateRect(g_hset, NULL, FALSE); break;
-    case A_TRAYADD:
-        AddTrayApp(h);
-        ScanRunning(); UpdateGeometry(); Kick(); BuildRows(); SettingsRedraw();
-        break;
+    case A_LPHKEDIT: CaptureHotkeyEx(h, 1); BuildRows(); if (g_hset) InvalidateRect(g_hset, NULL, FALSE); break;
+    case A_LPRECCLR: LpRecentClear(); break;
     case A_GAMEADD: {
         HWND f = GetForegroundWindow();
         DWORD fpid = 0; if (f) GetWindowThreadProcessId(f, &fpid);
@@ -12105,10 +15134,10 @@ static void DoAct(HWND h, int act) {
         break;
     }
     case A_ALLWIDGETON:
-        cfg.clock = 1; cfg.notes = 1; cfg.notifyW = 1; cfg.ctrlCenter = 1; cfg.resMon = 1; cfg.modeW = 1; cfg.trayW = 1; cfg.toolW = 1; cfg.powerW = 1;
+        cfg.clock = 1; cfg.notes = 1; cfg.notifyW = 1; cfg.ctrlCenter = 1; cfg.resMon = 1; cfg.modeW = 1; cfg.trayW = 1; cfg.toolW = 1; cfg.powerW = 1; cfg.battW = 1; cfg.imeW = 1;
         ApplySettings(); break;   /* reflections keep their own setting */
     case A_ALLWIDGETOFF:
-        cfg.clock = 0; cfg.notes = 0; cfg.notifyW = 0; cfg.ctrlCenter = 0; cfg.resMon = 0; cfg.modeW = 0; cfg.trayW = 0; cfg.toolW = 0; cfg.powerW = 0;
+        cfg.clock = 0; cfg.notes = 0; cfg.notifyW = 0; cfg.ctrlCenter = 0; cfg.resMon = 0; cfg.modeW = 0; cfg.trayW = 0; cfg.toolW = 0; cfg.powerW = 0; cfg.battW = 0; cfg.imeW = 0;
         ApplySettings(); break;
     case A_PICKDARKDIR: {
         BROWSEINFOW b;
@@ -12161,11 +15190,63 @@ static void DoAct(HWND h, int act) {
         break;
     }
     default:
-        if (act >= A_TRAYREMOVE && act < A_TRAYREMOVE + MAXTRAYAPPS) {
-            RemoveTrayApp(act - A_TRAYREMOVE);
-            ScanRunning(); UpdateGeometry(); Kick(); BuildRows(); SettingsRedraw();
+        if (act >= A_ENGUP && act < A_ENGUP + MAX_ENG) {
+            int e = act - A_ENGUP;
+            if (e > 0 && e < g_neng) { SrchEng t = g_eng[e]; g_eng[e] = g_eng[e - 1]; g_eng[e - 1] = t; SrchEngSave(); BuildRows(); SettingsRedraw(); }
             break;
         }
+        if (act >= A_ENGDEL && act < A_ENGDEL + MAX_ENG) {
+            int e = act - A_ENGDEL;
+            if (e >= 0 && e < g_neng) {
+                WCHAR msg[160];
+                wsprintfW(msg, L"确定删除搜索引擎“%s”吗？", g_eng[e].name);
+                if (MessageBoxW(g_hset, msg, L"MiniDock", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    for (int k = e; k + 1 < g_neng; k++) g_eng[k] = g_eng[k + 1];
+                    g_neng--;
+                    SrchEngSave(); BuildRows(); SettingsRedraw();
+                }
+            }
+            break;
+        }
+        if (act >= A_ENGDN && act < A_ENGDN + MAX_ENG) {
+            int e = act - A_ENGDN;
+            if (e >= 0 && e + 1 < g_neng) { SrchEng t = g_eng[e]; g_eng[e] = g_eng[e + 1]; g_eng[e + 1] = t; SrchEngSave(); BuildRows(); SettingsRedraw(); }
+            break;
+        }
+        if (act >= A_ENGREN && act < A_ENGREN + MAX_ENG) {
+            int e = act - A_ENGREN;
+            if (e >= 0 && e < g_neng) {
+                WCHAR nm[40];
+                lstrcpynW(nm, g_eng[e].name, 40);
+                if (InputBox(g_hset, L"重命名搜索引擎", L"名称：", nm, 40, NULL, NULL, 0) && nm[0]) {
+                    lstrcpynW(g_eng[e].name, nm, 40);
+                    SrchEngSave(); BuildRows(); SettingsRedraw();
+                }
+            }
+            break;
+        }
+
+        if (act >= A_ENGCOLOR && act < A_ENGCOLOR + MAX_ENG) {
+            int e = act - A_ENGCOLOR;
+            if (e >= 0 && e < g_neng) {
+                CHOOSECOLORW cc;
+                COLORREF cust[16];
+                ZeroMemory(&cc, sizeof cc);
+                ZeroMemory(cust, sizeof cust);
+                cc.lStructSize = sizeof cc;
+                cc.hwndOwner = g_hset;
+                cc.lpCustColors = cust;
+                cc.rgbResult = RGB((g_eng[e].color >> 16) & 255, (g_eng[e].color >> 8) & 255, g_eng[e].color & 255);
+                cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+                if (ChooseColorW(&cc)) {
+                    g_eng[e].color = 0xFF000000u | ((DWORD)GetRValue(cc.rgbResult) << 16) | ((DWORD)GetGValue(cc.rgbResult) << 8) | GetBValue(cc.rgbResult);
+                    SrchEngSave();
+                    SettingsRedraw();
+                }
+            }
+            break;
+        }
+
         if ((act >= A_ITEM && act < A_ITEM + 200) || (act >= A_DARKITEM && act < A_DARKITEM + 200)) {
             BOOL darkItem = (act >= A_DARKITEM && act < A_DARKITEM + 200);
             int ii = darkItem ? act - A_DARKITEM : act - A_ITEM;
@@ -12196,6 +15277,7 @@ static void ClampScroll(void) {
 }
 
 static void SwitchPage(int p) {
+    if (p != g_page) { g_pgA = 0.f; g_pgT0 = GetTickCount(); }   /* start the fade / slide-in */
     g_page = p;
     g_scroll = 0;
     if (g_search && g_searching) { g_searching = FALSE; g_q[0] = 0; SetWindowTextW(g_search, L""); }
@@ -12210,6 +15292,29 @@ static void DarkTitle(HWND h) { BOOL d = g_uiDark; DwmSetWindowAttribute(h, 20, 
 static HBRUSH g_sbrush;
 static BOOL g_sbrushDark = -1;
 
+static BOOL MicaWanted(void) { return g_osBuild >= 22621 && !UiHC(); }   /* 设置窗口固定使用云母 */
+
+/* Title bar and backdrop: with Mica the system draws the backdrop through the title bar too (the client area
+   is extended over the whole window); without it the caption takes the page colour so there is no seam. */
+static void SetWindowChrome(HWND h) {
+    if (!h) return;
+    BOOL mica = MicaWanted(), hc = UiHC();
+    if (g_osBuild >= 22621) { int bd = mica ? 2 /* DWMSBT_MAINWINDOW */ : 1 /* DWMSBT_NONE */; DwmSetWindowAttribute(h, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &bd, sizeof bd); }
+    MARGINS mg = { 0, 0, 0, 0 };
+    if (mica) { mg.cxLeftWidth = mg.cxRightWidth = mg.cyTopHeight = mg.cyBottomHeight = -1; }
+    DwmExtendFrameIntoClientArea(h, &mg);
+    if (g_osBuild >= 22000) {
+        COLORREF cap, txt = g_uiDark ? RGB(250, 250, 250) : RGB(26, 26, 26);
+        if (hc) cap = 0xFFFFFFFF;                      /* DWMWA_COLOR_DEFAULT: the system's own high-contrast caption */
+        else if (mica) cap = 0xFFFFFFFE;               /* DWMWA_COLOR_NONE: let the backdrop through */
+        else cap = g_uiDark ? RGB(32, 32, 32) : RGB(243, 243, 243);
+        DwmSetWindowAttribute(h, 35 /* CAPTION_COLOR */, &cap, sizeof cap);
+        DwmSetWindowAttribute(h, 34 /* BORDER_COLOR */, &cap, sizeof cap);
+        if (!hc) DwmSetWindowAttribute(h, 36 /* TEXT_COLOR */, &txt, sizeof txt);
+    }
+    g_micaApplied = mica;
+}
+
 static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
@@ -12218,12 +15323,24 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC dc = BeginPaint(h, &ps);
         RECT rc;
         GetClientRect(h, &rc);
-        if (!g_sbmp || g_sw != rc.right || g_sh != rc.bottom) {
-            if (g_sbmp) { SelectObject(g_sdc, g_sold); DeleteObject(g_sbmp); }
-            g_sbmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        if (rc.right < 1 || rc.bottom < 1) { EndPaint(h, &ps); return 0; }
+        BOOL mica = MicaWanted();
+        if (mica != g_micaApplied) SetWindowChrome(h);   /* the option or the system theme changed */
+        if (!g_sbmp || g_sw != rc.right || g_sh != rc.bottom || mica != g_sbmpMica) {
+            if (g_sbmp) { SelectObject(g_sdc, g_sold); DeleteObject(g_sbmp); g_sbmp = NULL; }
+            g_sbits = NULL;
+            if (mica) {   /* top-down 32-bit DIB so the alpha channel survives the BitBlt */
+                BITMAPINFO bi;
+                ZeroMemory(&bi, sizeof bi);
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = rc.right; bi.bmiHeader.biHeight = -rc.bottom; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+                g_sbmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&g_sbits, NULL, 0);
+            } else g_sbmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            if (!g_sbmp) { EndPaint(h, &ps); return 0; }
             g_sold = (HBITMAP)SelectObject(g_sdc, g_sbmp);
-            g_sw = rc.right; g_sh = rc.bottom;
+            g_sw = rc.right; g_sh = rc.bottom; g_sbmpMica = mica;
         }
+        g_micaPaint = mica && g_sbits != NULL;
         PaintSettings(g_sdc, rc.right, rc.bottom);
         ClampScroll();
         BitBlt(dc, 0, 0, rc.right, rc.bottom, g_sdc, 0, 0, SRCCOPY);
@@ -12231,15 +15348,35 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CTLCOLOREDIT: {
+        if (UiHC()) {
+            SetTextColor((HDC)w, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor((HDC)w, GetSysColor(COLOR_WINDOW));
+            return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        }
+        ARGB fill = CtrlFill();
+        COLORREF color = RGB((fill >> 16) & 255, (fill >> 8) & 255, fill & 255);
         if (g_sbrushDark != g_uiDark || !g_sbrush) {
             if (g_sbrush) DeleteObject(g_sbrush);
-            g_sbrush = CreateSolidBrush(g_uiDark ? RGB(52, 54, 62) : RGB(232, 235, 243));
+            g_sbrush = CreateSolidBrush(color);
             g_sbrushDark = g_uiDark;
         }
         SetTextColor((HDC)w, g_uiDark ? RGB(236, 237, 242) : RGB(28, 30, 38));
-        SetBkColor((HDC)w, g_uiDark ? RGB(52, 54, 62) : RGB(232, 235, 243));
+        SetBkColor((HDC)w, color);
         return (LRESULT)g_sbrush;
     }
+    case WM_CHAR:
+        if (g_searchFocus) {
+            int n2 = lstrlenW(g_q);
+            if (w == 8) { if (n2 > 0) g_q[n2 - 1] = 0; }
+            else if (w == 27) { g_q[0] = 0; g_searchFocus = FALSE; }
+            else if (w == 13) { g_searchFocus = FALSE; }
+            else if (w >= 32 && n2 < 63) { g_q[n2] = (WCHAR)w; g_q[n2 + 1] = 0; }
+            g_searching = g_q[0] != 0;
+            g_scroll = 0;
+            SettingsRedraw();
+            return 0;
+        }
+        return 0;
     case WM_COMMAND:
         if ((HWND)l == g_search && HIWORD(w) == EN_CHANGE) {
             GetWindowTextW(g_search, g_q, 64);
@@ -12249,7 +15386,8 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_SETTINGCHANGE:
-        if (l && !lstrcmpW((LPCWSTR)l, L"ImmersiveColorSet")) { UpdateTheme(); DarkTitle(h); if (g_search) InvalidateRect(g_search, NULL, TRUE); SettingsRedraw(); }
+        if (l && !lstrcmpW((LPCWSTR)l, L"ImmersiveColorSet")) { UpdateTheme(); DarkTitle(h); SetWindowChrome(h); if (g_search) InvalidateRect(g_search, NULL, TRUE); SettingsRedraw(); }
+        else if (w == SPI_SETHIGHCONTRAST) { SetWindowChrome(h); if (g_search) InvalidateRect(g_search, NULL, TRUE); SettingsRedraw(); }   /* high-contrast theme switched on / off */
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mm = (MINMAXINFO *)l;
@@ -12260,13 +15398,13 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SIZE:
         SetFrostGrab();
         if (g_search && w != SIZE_MINIMIZED) {
-            float x0 = (float)(Sc(SBW) + Sc(30)), cw = (float)(LOWORD(l) - Sc(SBW) - Sc(60));
+            float x0 = (float)(SidebarWidth() + Sc(UI_PAD)), cw = (float)(LOWORD(l) - SidebarWidth() - Sc(2 * UI_PAD));
             MoveWindow(g_search, (int)(x0 + cw - Sc(230) + Sc(32)), Sc(28), Sc(190), Sc(20), TRUE);
         }
         ClampScroll();
         SettingsRedraw();
         return 0;
-    case WM_TIMER: SettingsRedraw(); return 0;
+    case WM_TIMER: SettingsRedraw(); return 0;   /* id 1: live stats page, id 2: control animations */
     case WM_MOUSEMOVE: {
         float x = (float)GET_X_LPARAM(l), y = (float)GET_Y_LPARAM(l);
         if (g_rowDrag >= 0) {
@@ -12277,10 +15415,10 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         int sh = -1, part = 0, rh = -1;
-        if (x < Sc(SBW)) { int i = (int)((y - Sc(78)) / Sc(42)); if (y >= Sc(78) && i >= 0 && i < NENT) sh = i; }
+        if (x < SidebarWidth()) { int i = (int)((y - Sc(78)) / Sc(44)); if (y >= Sc(78) && i >= 0 && i < NENT) sh = i; }
         else rh = RowHit(x, y, &part);
-        if (sh != g_sbHot || rh != g_rowHot) {
-            g_sbHot = sh; g_rowHot = rh;
+        if (sh != g_sbHot || rh != g_rowHot || (rh >= 0 && g_row[rh].type == R_ENGROW && part != g_hotPart)) {
+            g_sbHot = sh; g_rowHot = rh; g_hotPart = part;
             SettingsRedraw();
             TRACKMOUSEEVENT te = { sizeof te, TME_LEAVE, h, 0 };
             TrackMouseEvent(&te);
@@ -12296,15 +15434,39 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN: {
         float x = (float)GET_X_LPARAM(l), y = (float)GET_Y_LPARAM(l);
         SetFocus(h);
-        if (x < Sc(SBW)) {
-            int i = (int)((y - Sc(78)) / Sc(42));
+        {
+            RECT crc; GetClientRect(h, &crc);
+            int cwFull = crc.right - crc.left;
+            float bx = (float)(SidebarWidth() + Sc(UI_PAD)), cw2 = (float)(cwFull - SidebarWidth() - Sc(2 * UI_PAD));
+            float sx2 = bx + cw2 - Sc(230), sy2 = (float)Sc(22);
+            BOOL inBox = x >= sx2 && x <= sx2 + Sc(230) && y >= sy2 && y <= sy2 + Sc(32);
+            if (inBox != g_searchFocus) { g_searchFocus = inBox; SettingsRedraw(); }
+            if (inBox) return 0;
+        }
+        if (x < SidebarWidth()) {
+            if (y >= Sc(8) && y < Sc(58)) {
+                g_sidebarCollapsed = !g_sidebarCollapsed;
+                RECT cr; GetClientRect(h, &cr);
+                int cw = cr.right - SidebarWidth() - Sc(2 * UI_PAD);
+                float x0 = (float)(SidebarWidth() + Sc(UI_PAD));
+                if (g_search) MoveWindow(g_search, (int)(x0 + cw - Sc(230) + Sc(32)), Sc(28), Sc(190), Sc(20), TRUE);
+                ClampScroll(); SettingsRedraw(); return 0;
+            }
+            int i = (int)((y - Sc(78)) / Sc(44));
             if (y >= Sc(78) && i >= 0 && i < NENT && ParentOf(g_page) != g_ent[i]) SwitchPage(g_ent[i]);
             else if (y >= Sc(78) && i >= 0 && i < NENT && g_page >= SUBBASE) SwitchPage(g_ent[i]);
             return 0;
         }
         if (HasTabs() && y >= Sc(70) && y < Sc(112) && x >= g_x0 && x <= g_x0 + g_cw) {
-            BOOL sbg = (g_page == 4 || g_page == 30);
-            int t = x > g_x0 + g_cw / 2 ? (sbg ? 30 : 21) : (sbg ? 4 : 1);
+            int t;
+            if (g_page == 3 || g_page == 31 || g_page == 32) {
+                float gap = (float)Sc(8), tw = (g_cw - gap * 2.f) / 3.f;
+                int k = (int)((x - g_x0) / (tw + gap)); if (k < 0) k = 0; if (k > 2) k = 2;
+                t = k == 0 ? 3 : k == 1 ? 31 : 32;
+            } else {
+                BOOL sbg = (g_page == 4 || g_page == 30);
+                t = x > g_x0 + g_cw / 2 ? (sbg ? 30 : 21) : (sbg ? 4 : 1);
+            }
             if (t != g_page) SwitchPage(t);
             return 0;
         }
@@ -12352,6 +15514,11 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         } else if (r->type == R_LINK) { SwitchPage(r->mn); }
         else if (r->type == R_BTN || (r->type == R_BTN2 && part == 5)) { DoAct(h, r->act); SettingsRedraw(); }
         else if (r->type == R_BTN2 && part == 6) { DoAct(h, r->act2); SettingsRedraw(); }
+        else if (r->type == R_ENGROW && part == 1) { if (r->v2) *r->v2 = !*r->v2; ApplySettings(); SettingsRedraw(); }
+        else if (r->type == R_ENGROW && part >= 7 && part <= 11) {
+            int ac = part == 7 ? r->act : part == 8 ? r->act2 : part == 9 ? r->act3 : part == 10 ? r->act4 : r->act5;
+            DoAct(h, ac); SettingsRedraw();
+        }
         else if (r->type == R_ITEM) { DoAct(h, r->act); BuildRows(); SettingsRedraw(); }
         else if (r->type == R_COLOR) {
             if (part == 7) {
@@ -12386,7 +15553,7 @@ static LRESULT CALLBACK SetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static FrostSnap g_setFrost;
 static POINT g_setFrostPos = { 1, 1 };
 static void SetFrostGrab(void) {
-    if (!cfg.uiFrost || !g_hset) { FrostSnapFree(&g_setFrost); return; }
+    if (!cfg.uiFrost || EcoActive() || !g_hset) { FrostSnapFree(&g_setFrost); return; }
     RECT r;
     if (!GetWindowRect(g_hset, &r)) return;
     POINT np = { r.left, r.top };
@@ -12444,13 +15611,10 @@ static void ShowSettings(int page) {
     }
     if (!g_hset) return;
     HideTaskbarButton(g_hset);
-    {
-        float x0 = (float)(Sc(SBW) + Sc(30)), cw = (float)(W - Sc(SBW) - Sc(30) - Sc(30));
-        g_search = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, (int)(x0 + cw - Sc(230) + Sc(32)), Sc(28), Sc(190), Sc(20), g_hset, (HMENU)900, g_inst, NULL);
-        SendMessageW(g_search, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
-        SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"搜索设置");
-    }
+    g_search = NULL;   /* 搜索框为自绘控件，不再创建原生 EDIT（避免与背景色块叠加） */
+    g_searchFocus = FALSE;
     DarkTitle(g_hset);
+    SetWindowChrome(g_hset);
     ShowWindow(g_hset, SW_SHOWNORMAL);
     SetForegroundWindow(g_hset);
     SetFrostGrab();
@@ -12461,7 +15625,7 @@ static void ShowSettings(int page) {
         gForceHide = FALSE;
         gHideTgt = 0;
         if (gFsTgt) { gFsTgt = 0; }
-        if (gFsHidden) { gFsHidden = FALSE; ShowWindow(g_hwnd, SW_SHOWNA); }
+        if (gFsHidden) { gFsHidden = FALSE; if (!cfg.sbOnly || !cfg.statusBar) ShowWindow(g_hwnd, SW_SHOWNA); }
         gFsPeek = TRUE; gFsNear = GetTickCount();
         UpdateGeometry();
         SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -12494,6 +15658,8 @@ static void AddTray(void) {
 
 /* ======================= settings -> runtime ======================= */
 static BOOL g_hkReg;
+static BOOL g_lpHkReg;
+static int g_lpHkMods, g_lpHkVk;   /* the chord that is registered right now */
 static HHOOK g_hkHook;
 /* Fallback for the global hotkey: RegisterHotKey fails while another program (a game, an IME, a recorder)
    owns the chord, and that is exactly when the shortcut is needed most. A low-level keyboard hook still
@@ -12530,6 +15696,13 @@ static void HookHotkey(BOOL on) {
 /* Registering a global hotkey can fail while another program still owns it (games, screen recorders,
    IMEs). Keep trying in the background instead of silently losing the shortcut for the whole session. */
 static void EnsureHotkey(void) {
+    if (!cfg.lpHkVk) { cfg.lpHkMods = MOD_CONTROL | MOD_ALT; cfg.lpHkVk = VK_SPACE; }
+    if (g_hwnd && g_lpHkReg && (g_lpHkMods != cfg.lpHkMods || g_lpHkVk != cfg.lpHkVk)) { UnregisterHotKey(g_hwnd, 2); g_lpHkReg = FALSE; }   /* the user picked another chord */
+    if (g_hwnd && !g_lpHkReg) {
+        g_lpHkReg = RegisterHotKey(g_hwnd, 2, cfg.lpHkMods | MOD_NOREPEAT, cfg.lpHkVk);
+        if (!g_lpHkReg) g_lpHkReg = RegisterHotKey(g_hwnd, 2, cfg.lpHkMods, cfg.lpHkVk);
+        if (g_lpHkReg) { g_lpHkMods = cfg.lpHkMods; g_lpHkVk = cfg.lpHkVk; }
+    }
     if (!cfg.hotkey) { if (g_hkReg) { UnregisterHotKey(g_hwnd, 1); g_hkReg = FALSE; } HookHotkey(FALSE); return; }
     if (g_hkReg) { HookHotkey(FALSE); return; }
     g_hkReg = RegisterHotKey(g_hwnd, 1, cfg.hkMods | MOD_NOREPEAT, cfg.hkVk);
@@ -12539,6 +15712,29 @@ static void EnsureHotkey(void) {
 static BOOL g_taskbarStateSaved;
 static LPARAM g_taskbarOriginalState = ABS_ALWAYSONTOP;
 static int g_taskTopApplied = -1;
+typedef struct { HWND h; LONG ex; BOOL visible, valid, layeredInfo; BYTE alpha; COLORREF colorKey; DWORD flags; } TaskbarWindowState;
+static TaskbarWindowState g_taskPrimary, g_taskSecondary;
+static void SaveTaskbarWindow(TaskbarWindowState *st, HWND h) {
+    if (!st || !h || !IsWindow(h) || (st->valid && st->h == h)) return;
+    ZeroMemory(st, sizeof(*st));
+    st->h = h; st->ex = GetWindowLongW(h, GWL_EXSTYLE); st->visible = IsWindowVisible(h);
+    st->valid = TRUE;
+    if (st->ex & WS_EX_LAYERED) st->layeredInfo = GetLayeredWindowAttributes(h, &st->colorKey, &st->alpha, &st->flags);
+}
+static void RestoreTaskbarWindow(TaskbarWindowState *st) {
+    if (!st || !st->valid || !st->h || !IsWindow(st->h)) return;
+    SetWindowLongW(st->h, GWL_EXSTYLE, st->ex);
+    SetWindowPos(st->h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if ((st->ex & WS_EX_LAYERED) && st->layeredInfo)
+        SetLayeredWindowAttributes(st->h, st->colorKey, st->alpha, st->flags);
+    ShowWindow(st->h, st->visible ? SW_SHOWNA : SW_HIDE);
+}
+static void RestoreTaskbarState(void) {
+    HWND t = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (t && g_taskbarStateSaved) { APPBARDATA ab; ZeroMemory(&ab, sizeof ab); ab.cbSize = sizeof ab; ab.hWnd = t; ab.lParam = g_taskbarOriginalState; SHAppBarMessage(ABM_SETSTATE, &ab); SHAppBarMessage(ABM_WINDOWPOSCHANGED, &ab); }
+    RestoreTaskbarWindow(&g_taskPrimary);
+    RestoreTaskbarWindow(&g_taskSecondary);
+}
 /* Explorer owns the taskbar position and rejects ABM_SETPOS from other processes, so the edge lives in
    HKCU\...\Explorer\StuckRects3 (Settings[12]: 0 left, 1 top, 2 right, 3 bottom) and needs an Explorer restart. */
 static void SetTaskbarEdge(int top) {
@@ -12600,6 +15796,9 @@ static void ApplyTaskbarWindow(HWND t, BOOL show) {
 static void ApplyTaskbar(void) {
     HWND t = FindWindowW(L"Shell_TrayWnd", NULL);
     HWND s = FindWindowW(L"Shell_SecondaryTrayWnd", NULL);
+    if (t && !g_waBaseSaved) { SystemParametersInfoW(SPI_GETWORKAREA, 0, &g_waBase, 0); g_waBaseSaved = TRUE; }
+    SaveTaskbarWindow(&g_taskPrimary, t);
+    SaveTaskbarWindow(&g_taskSecondary, s);
     if (t && !g_taskbarStateSaved) {
         APPBARDATA get;
         ZeroMemory(&get, sizeof get); get.cbSize = sizeof get; get.hWnd = t;
@@ -12630,7 +15829,7 @@ static void ApplySettings(void) {
     static DWORD lastGrpSig;
     static int lastLog = -1;
     if (lastLog != cfg.logCollect) { lastLog = cfg.logCollect; if (cfg.logCollect) LogEvent(L"log-collection-enabled", 0); }
-    static int lastTrayHide = -1, lastMinAnim = -1, lastNotes = -1, lastClock = -1, lastNotifyW = -1, lastPin = -2;
+    static int lastTrayHide = -1, lastMinAnim = -1, lastNotes = -1, lastClockInterval = -1, lastNotifyW = -1, lastPin = -2;
     if (cfg.zoomSize < cfg.iconSize) cfg.zoomSize = cfg.iconSize;
     int need = CacheFor(Pxs(cfg.zoom ? (cfg.zoomSize > cfg.iconSize ? cfg.zoomSize : cfg.iconSize) : cfg.iconSize));
     if (need > g_cacheSize) { g_cacheSize = need; ReloadAllIcons(); }
@@ -12640,22 +15839,29 @@ static void ApplySettings(void) {
     else { SetTimer(g_hwnd, T_HIDE, 120, NULL); gLastNear = GetTickCount(); }
     if (cfg.trayHide != lastTrayHide) { lastTrayHide = cfg.trayHide; if (cfg.trayHide) Shell_NotifyIconW(NIM_DELETE, &g_nid); else AddTray(); }
     EnsureHotkey();
-    if (cfg.minAnim != lastMinAnim) { lastMinAnim = cfg.minAnim; SetMinHook(cfg.minAnim); }
-    { UINT ms = (UINT)(cfg.frostHold < 1 ? 1 : cfg.frostHold > 10 ? 10 : cfg.frostHold) * 1000; if (g_hwnd) SetTimer(g_hwnd, T_FROST, ms, NULL); }
+    { int effective = MinAnimActive() ? 1 : 0, sig = effective ? 1 + (cfg.minStyle == 1) : 0; if (sig != lastMinAnim) { lastMinAnim = sig; SetMinHook(effective); } }
+    if (g_hwnd) {
+        if (EcoActive()) KillTimer(g_hwnd, T_FROST);
+        else { UINT ms = (UINT)(cfg.frostHold < 1 ? 1 : cfg.frostHold > 10 ? 10 : cfg.frostHold) * 1000; SetTimer(g_hwnd, T_FROST, ms, NULL); }
+    }
     HideTaskbarButton(g_hwnd);
     {   /* rebuilding every group icon is expensive: only do it when something they are drawn from changed
            (this used to run on every slider movement, which is what made the settings page stutter) */
         DWORD sig = 2166136261u;
-        int v[9] = { cfg.plateMode, cfg.plateTheme, cfg.plateRadius, cfg.plateOpacity, cfg.grpBg, cfg.grpOpacity, cfg.groupFrost, g_dark, nItems };
+        int v[9] = { cfg.plateMode, cfg.plateTheme, cfg.plateRadius, cfg.plateOpacity, cfg.grpBg, cfg.grpOpacity, cfg.groupFrost && !EcoActive(), g_dark, nItems };
         for (int i = 0; i < 9; i++) { sig ^= (DWORD)v[i]; sig *= 16777619u; }
         if (sig != lastGrpSig) { lastGrpSig = sig; RebuildGroups(); }
     }
     ApplyTaskbar();
     if (cfg.guardian) SpawnGuardian();
     if (cfg.notes != lastNotes) { lastNotes = cfg.notes; if (cfg.notes) AddNote(); else RemoveNote(); }
-    if (cfg.clock != lastClock) {
-        lastClock = cfg.clock;
-        if (cfg.clock) SetTimer(g_hwnd, T_CLOCK, cfg.clockSec ? 1000 : 20000, NULL); else KillTimer(g_hwnd, T_CLOCK);
+    {   /* retain the clock widget in eco mode, but avoid a 1 Hz wake-up just to redraw seconds */
+        int interval = !(cfg.clock || cfg.battW) ? 0 : (EcoActive() ? 60000 : ((cfg.clock && cfg.clockSec) ? 1000 : 20000));
+        if (interval != lastClockInterval) {
+            lastClockInterval = interval;
+            if (interval) SetTimer(g_hwnd, T_CLOCK, (UINT)interval, NULL);
+            else KillTimer(g_hwnd, T_CLOCK);
+        }
     }
     if (cfg.notifyW != lastNotifyW) {
         lastNotifyW = cfg.notifyW;
@@ -12664,12 +15870,15 @@ static void ApplySettings(void) {
     if (lastPin != cfg.pinMenu) { lastPin = cfg.pinMenu; SetPinMenu(cfg.pinMenu != 0); }
     ClosePreview();
     UpdateGeometry();
-    { static int lastEco = -1; if (lastEco < 0) lastEco = cfg.ecoMode; else if (cfg.ecoMode != lastEco) {
+    if (g_hwnd && cfg.sbOnly && cfg.statusBar) ShowWindow(g_hwnd, SW_HIDE);
+    else if (g_hwnd && !IsWindowVisible(g_hwnd) && !gFsHidden && !gFsTgt) if (!cfg.sbOnly || !cfg.statusBar) ShowWindow(g_hwnd, SW_SHOWNA);
+    /* ecoMode is a runtime override only: user-selected visual settings remain untouched on disk. */
+    { static int lastEco = -1; if (lastEco != cfg.ecoMode) {
         lastEco = cfg.ecoMode;
-        if (cfg.ecoMode) { cfg.bgMode = 0; cfg.groupFrost = 0; cfg.lpFrost = 0; cfg.uiFrost = 0; cfg.menuFrost = 0; cfg.preview = 0; cfg.minAnim = 0; }
-        else { cfg.bgMode = 2; cfg.groupFrost = 1; cfg.lpFrost = 1; cfg.uiFrost = 1; cfg.menuFrost = 1; cfg.preview = 1; cfg.minAnim = 1; }
-      } }
-    if (cfg.bgMode == 2) UpdateFrost();
+        if (EcoActive()) ReleaseDockFrost();
+        else if (g_hwnd) SetTimer(g_hwnd, T_SCAN, 300, NULL); /* refresh running states after leaving eco */
+    } }
+    if (cfg.bgMode == 2 && !EcoActive()) UpdateFrost();
     Kick();
     ScheduleSave();
     if (g_hset) { DarkTitle(g_hset); InvalidateRect(g_hset, NULL, FALSE); }
@@ -12715,817 +15924,179 @@ static void PinPath(const WCHAR *path) {
     Kick();
 }
 
-/* ======================= in-app updater: check, download, verify, swap =======================
-   Checking for updates was never the hard part. The old flow only turned a tag name into a
-   browser page, which left the user to find the asset, download it over a link that is often
-   blocked, unpack it and move it over the running exe by hand. This finishes the round trip:
+static volatile LONG g_updBusy;
+static void TrayBalloon(const WCHAR *title, const WCHAR *text);
 
-       check the release -> race the mirrors -> download -> verify SHA-256 -> swap on exit
+/* SemVer comparison: a stable release sorts after a prerelease with the same numeric version. */
+static int PreIdCompare(const char *a, const char *b) {
+    char x[64], y[64]; int nx = 0, ny = 0;
+    while (*a && *a != '.' && *a != '+') { if (nx < 63) x[nx++] = *a; a++; }
+    while (*b && *b != '.' && *b != '+') { if (ny < 63) y[ny++] = *b; b++; }
+    x[nx] = 0; y[ny] = 0;
+    BOOL xn = nx > 0, yn = ny > 0;
+    for (int i = 0; i < nx; i++) if (x[i] < '0' || x[i] > '9') xn = FALSE;
+    for (int i = 0; i < ny; i++) if (y[i] < '0' || y[i] > '9') yn = FALSE;
+    if (xn && yn) {
+        int ix = 0, iy = 0;
+        while (ix < nx - 1 && x[ix] == '0') ix++;
+        while (iy < ny - 1 && y[iy] == '0') iy++;
+        int lx = nx - ix, ly = ny - iy;
+        if (lx != ly) return lx > ly ? 1 : -1;
+        int c = memcmp(x + ix, y + iy, lx);
+        return c > 0 ? 1 : (c < 0 ? -1 : 0);
+    }
+    if (xn != yn) return xn ? -1 : 1; /* numeric prerelease identifiers sort before non-numeric */
+    int c = _stricmp(x, y);
+    return c > 0 ? 1 : (c < 0 ? -1 : 0);
+}
 
-   Nothing is replaced before the bytes match the digest GitHub publishes for that asset, and
-   the swap is a `move` performed by a detached shell after this process is gone, because
-   Windows will not let a running image overwrite itself.
-*/
+/* SemVer comparison: stable releases sort after prereleases with the same numeric version. */
+static int VerCompare(const char *a, const char *b) {
+    int av[3] = {0,0,0}, bv[3] = {0,0,0};
+    const char *ap = a, *bp = b;
+    while (*ap && !(*ap >= '0' && *ap <= '9')) ap++;
+    while (*bp && !(*bp >= '0' && *bp <= '9')) bp++;
+    for (int i = 0; i < 3; i++) {
+        while (*ap >= '0' && *ap <= '9') av[i] = av[i] * 10 + (*ap++ - '0');
+        while (*bp >= '0' && *bp <= '9') bv[i] = bv[i] * 10 + (*bp++ - '0');
+        if (av[i] != bv[i]) return av[i] > bv[i] ? 1 : -1;
+        if (*ap == '.') ap++;
+        if (*bp == '.') bp++;
+    }
+    while (*ap && *ap != '-' && *ap != '+') ap++;
+    while (*bp && *bp != '-' && *bp != '+') bp++;
+    BOOL apre = (*ap == '-'), bpre = (*bp == '-');
+    if (apre != bpre) return apre ? -1 : 1;
+    if (!apre) return 0;
+    ap++; bp++;
+    for (;;) {
+        int c = PreIdCompare(ap, bp);
+        if (c) return c;
+        while (*ap && *ap != '.' && *ap != '+') ap++;
+        while (*bp && *bp != '.' && *bp != '+') bp++;
+        BOOL an = (*ap == '.'), bn = (*bp == '.');
+        if (!an || !bn) return an == bn ? 0 : (an ? 1 : -1);
+        ap++; bp++;
+    }
+}
 
-#define UPD_REPO   L"wang01116/MiniDock"
-#define UPD_LATEST L"https://api.github.com/repos/" UPD_REPO L"/releases/latest"
-#define UPD_LIST   L"https://api.github.com/repos/" UPD_REPO L"/releases?per_page=15"
-#define UPD_HDR    L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28"
+static BOOL JsonGetString(char *obj, char *end, const char *key, char *out, int cap) {
+    char k[64];
+    if (!obj || !end || !out || cap < 2) return FALSE;
+    wsprintfA(k, "\"%s\"", key);
+    char *p = strstr(obj, k);
+    if (!p || p >= end) return FALSE;
+    p = strchr(p + lstrlenA(k), ':');
+    if (!p || p >= end) return FALSE;
+    p++; while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (p >= end || *p++ != '\"') return FALSE;
+    int n = 0;
+    while (p < end && *p != '\"' && n < cap - 1) {
+        if (*p == '\\' && p + 1 < end) p++;
+        out[n++] = *p++;
+    }
+    out[n] = 0;
+    return n > 0;
+}
+static BOOL JsonGetBool(char *obj, char *end, const char *key) {
+    char k[64]; wsprintfA(k, "\"%s\"", key);
+    char *p = strstr(obj, k);
+    if (!p || p >= end) return FALSE;
+    p = strchr(p + lstrlenA(k), ':');
+    if (!p || p >= end) return FALSE;
+    p++; while (*p == ' ' || *p == '\t') p++;
+    return !strncmp(p, "true", 4);
+}
 
-#define UPD_TMO        12000
-#define UPD_PROBE_TMO   2500
-#define UPD_FAST_MS     1200   /* a mirror this quick is good enough; probing more costs the user time */
-#define UPD_PROBE_BUDGET 6000  /* total spent comparing mirrors before the download starts */
-#define UPD_SMALL_CAP (8u * 1024u * 1024u)     /* API answers are kilobytes */
-#define UPD_BIG_CAP   (256u * 1024u * 1024u)   /* the asset itself */
-#define UPD_MIRRORS    5
-
-static volatile LONG g_updBusy;   /* one updater worker at a time */
-
-/* Reverse proxies for release assets: `https://<mirror>/<original-url>`. The winner is
-   decided by timing a real request, not by this order: these hosts come and go, and plain
-   github.com is frequently unreachable here, so "just download it" is not a plan. */
-static const WCHAR *const g_updMirror[UPD_MIRRORS] = {
-    L"https://gh-proxy.com/", L"https://ghfast.top/", L"https://ghproxy.net/",
-    L"https://gh.llkk.cc/", L"https://mirror.houlang.cloud/"
-};
-
-/* ---- versions ---- */
-typedef struct { int mj, mn, pt, bd; BOOL hasBd; WCHAR text[24]; } Ver;
-
-/* "1.7.4" / "v1.7.4" / "1.7.4-65-abc1234". Only three dot-separated numbers qualify, so
-   a date like 2026.11.06 or a four-part 1.2.3.4 cannot pass as a version. */
-static BOOL VerParse(const char *s, Ver *v) {
-    int part[3], n = 0;
-    if (!s) return FALSE;
-    while (*s == ' ' || *s == 'v' || *s == 'V') s++;
-    ZeroMemory(v, sizeof *v);
-    while (n < 3) {
-        int val = 0, digits = 0;
-        if (*s < '0' || *s > '9') return FALSE;
-        while (*s >= '0' && *s <= '9') {
-            if (++digits > 4) return FALSE;
-            val = val * 10 + (*s++ - '0');
+/* Return the matching closing brace while ignoring braces inside JSON strings. */
+static char *JsonObjectEnd(char *p) {
+    if (!p || *p != '{') return NULL;
+    int depth = 0; BOOL quoted = FALSE, escaped = FALSE;
+    for (; *p; p++) {
+        if (quoted) {
+            if (escaped) escaped = FALSE;
+            else if (*p == '\\') escaped = TRUE;
+            else if (*p == '"') quoted = FALSE;
+            continue;
         }
-        if (val > 999) return FALSE;
-        part[n++] = val;
-        if (n < 3) { if (*s != '.') return FALSE; s++; }
-    }
-    if (*s == '.' && s[1] >= '0' && s[1] <= '9') return FALSE;   /* four groups: not a version */
-    v->mj = part[0]; v->mn = part[1]; v->pt = part[2];
-    if (*s == '-') {   /* rolling dev build: <version>-<build>-<hash> */
-        int val = 0, digits = 0;
-        for (s++; *s >= '0' && *s <= '9'; s++) {
-            if (++digits > 9) return FALSE;
-            val = val * 10 + (*s - '0');
-        }
-        if (digits) { v->hasBd = TRUE; v->bd = val; }
-    }
-    if (v->hasBd) wsprintfW(v->text, L"%d.%d.%d-%d", v->mj, v->mn, v->pt, v->bd);
-    else wsprintfW(v->text, L"%d.%d.%d", v->mj, v->mn, v->pt);
-    return TRUE;
-}
-
-/* First version-looking token inside a longer string: a tag `dev`, a title
-   `Development build 2.0.0-8-abc1234` or an asset name all land here. */
-static BOOL VerScan(const char *raw, Ver *v) {
-    if (!raw) return FALSE;
-    while (*raw && (*raw < '0' || *raw > '9')) raw++;
-    return *raw ? VerParse(raw, v) : FALSE;
-}
-
-/* A release beats a dev snapshot of the same version; dev builds compare by number. */
-static BOOL VerNewer(const Ver *a, const Ver *b) {
-    if (a->mj != b->mj) return a->mj > b->mj;
-    if (a->mn != b->mn) return a->mn > b->mn;
-    if (a->pt != b->pt) return a->pt > b->pt;
-    if (!a->hasBd) return b->hasBd;
-    if (!b->hasBd) return FALSE;
-    return a->bd > b->bd;
-}
-
-static void UpdCur(Ver *v) {
-    char s[24];
-    WideCharToMultiByte(CP_UTF8, 0, APPVER, -1, s, sizeof s, NULL, NULL);
-    VerParse(s, v);
-}
-
-/* ---- SHA-256 (FIPS 180-4), the only integrity check the updater trusts ---- */
-typedef struct { DWORD h[8]; BYTE b[64]; UINT w; ULONGLONG n; } Sha256;
-
-static const DWORD g_shaK[64] = {
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-};
-
-#define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
-
-static void ShaBlock(Sha256 *c, const BYTE *p) {
-    DWORD w[64], a, b, d, e, f, g, h, x;
-    for (int i = 0; i < 16; i++)
-        w[i] = ((DWORD)p[i * 4] << 24) | ((DWORD)p[i * 4 + 1] << 16) | ((DWORD)p[i * 4 + 2] << 8) | p[i * 4 + 3];
-    for (int i = 16; i < 64; i++) {
-        DWORD s0 = ROR32(w[i - 15], 7) ^ ROR32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        DWORD s1 = ROR32(w[i - 2], 17) ^ ROR32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    a = c->h[0]; b = c->h[1]; x = c->h[2]; d = c->h[3];
-    e = c->h[4]; f = c->h[5]; g = c->h[6]; h = c->h[7];
-    for (int i = 0; i < 64; i++) {
-        DWORD t1 = h + (ROR32(e, 6) ^ ROR32(e, 11) ^ ROR32(e, 25)) + ((e & f) ^ (~e & g)) + g_shaK[i] + w[i];
-        DWORD t2 = (ROR32(a, 2) ^ ROR32(a, 13) ^ ROR32(a, 22)) + ((a & b) ^ (a & x) ^ (b & x));
-        h = g; g = f; f = e; e = d + t1; d = x; x = b; b = a; a = t1 + t2;
-    }
-    c->h[0] += a; c->h[1] += b; c->h[2] += x; c->h[3] += d;
-    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
-}
-
-static void ShaInit(Sha256 *c) {
-    static const DWORD iv[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
-    for (int i = 0; i < 8; i++) c->h[i] = iv[i];
-    c->w = 0; c->n = 0;
-}
-
-static void ShaUpdate(Sha256 *c, const void *p, UINT len) {
-    const BYTE *s = (const BYTE *)p;
-    c->n += len;
-    while (len) {
-        UINT take = 64 - c->w;
-        if (take > len) take = len;
-        for (UINT i = 0; i < take; i++) c->b[c->w + i] = s[i];
-        c->w += take; s += take; len -= take;
-        if (c->w == 64) { ShaBlock(c, c->b); c->w = 0; }
-    }
-}
-
-static void ShaFinal(Sha256 *c, BYTE out[32]) {
-    ULONGLONG bits = c->n * 8;
-    BYTE tail[72];
-    UINT n = 0;
-    tail[n++] = 0x80;
-    while ((c->w + n) % 64 != 56) tail[n++] = 0;
-    for (int i = 7; i >= 0; i--) tail[n++] = (BYTE)(bits >> (i * 8));
-    c->n -= n;   /* the padding is not message length */
-    ShaUpdate(c, tail, n);
-    for (int i = 0; i < 8; i++) {
-        out[i * 4] = (BYTE)(c->h[i] >> 24); out[i * 4 + 1] = (BYTE)(c->h[i] >> 16);
-        out[i * 4 + 2] = (BYTE)(c->h[i] >> 8); out[i * 4 + 3] = (BYTE)c->h[i];
-    }
-}
-
-/* Lowercase hex, as GitHub prints digests. */
-static void ShaHex(const BYTE h[32], char out[65]) {
-    static const char *d = "0123456789abcdef";
-    for (int i = 0; i < 32; i++) { out[i * 2] = d[h[i] >> 4]; out[i * 2 + 1] = d[h[i] & 15]; }
-    out[64] = 0;
-}
-
-/* Hash a file without holding it in memory: an asset may be tens of megabytes. */
-static BOOL ShaFile(const WCHAR *path, BYTE out[32]) {
-    BYTE *buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, 65536);
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    BOOL ok = buf != NULL && h != INVALID_HANDLE_VALUE;
-    Sha256 c;
-    if (ok) {
-        ShaInit(&c);
-        for (;;) {
-            DWORD got = 0;
-            if (!ReadFile(h, buf, 65536, &got, NULL)) { ok = FALSE; break; }
-            if (!got) break;
-            ShaUpdate(&c, buf, got);
-        }
-        if (ok) ShaFinal(&c, out);
-    }
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    if (buf) HeapFree(GetProcessHeap(), 0, buf);
-    return ok;
-}
-
-/* ---- just enough JSON ----
-   The previous code looked for "tag_name" with strstr over the whole document, which reads
-   the wrong value the moment a release note quotes that word. These helpers walk the object
-   structure and skip strings, so a key is only matched at the level it belongs to. */
-static const char *JSkipStr(const char *p) {
-    if (!p || *p != '"') return NULL;
-    for (p++; *p; p++) {
-        if (*p == '\\') { if (!p[1]) return NULL; p++; continue; }
-        if (*p == '"') return p + 1;
+        if (*p == '"') quoted = TRUE;
+        else if (*p == '{') depth++;
+        else if (*p == '}' && --depth == 0) return p;
     }
     return NULL;
 }
 
-static const char *JSkip(const char *p) {
-    if (!p) return NULL;
-    if (*p == '"') return JSkipStr(p);
-    if (*p == '{' || *p == '[') {
-        char open = *p, close = open == '{' ? '}' : ']';
-        int depth = 0;
-        while (*p) {
-            if (*p == '"') { p = JSkipStr(p); if (!p) return NULL; continue; }
-            if (*p == open) depth++;
-            else if (*p == close && --depth == 0) return p + 1;
-            p++;
-        }
-        return NULL;
-    }
-    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
-    return p;
-}
-
-/* Value of "key" at the top level of the object at `obj`, or NULL. */
-static const char *JField(const char *obj, const char *key) {
-    size_t klen = strlen(key);
-    const char *p = obj;
-    if (!p) return NULL;
-    while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
-    if (*p != '{') return NULL;
-    p++;
-    for (;;) {
-        while (*p == ' ' || *p == ',' || *p == '\r' || *p == '\n' || *p == '\t') p++;
-        if (*p != '"') return NULL;
-        const char *ks = p + 1, *ke = JSkipStr(p);
-        if (!ke) return NULL;
-        int hit = (size_t)(ke - ks - 1) == klen && !strncmp(ks, key, klen);
-        p = ke;
-        while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
-        if (*p != ':') return NULL;
-        p++;
-        while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
-        if (hit) return p;
-        p = JSkip(p);
-        if (!p) return NULL;
-    }
-}
-
-static BOOL JStr(const char *v, char *out, int cap) {
-    int i = 0;
-    if (!v || *v != '"') return FALSE;
-    for (v++; *v && *v != '"'; ) {
-        char c = *v++;
-        if (c == '\\') {
-            char e = *v++;
-            if (!e) break;
-            if (e == 'u') {   /* the API sends raw UTF-8; only control chars are escaped */
-                for (int k = 0; k < 4 && *v; k++) v++;
-                c = '?';
-            } else c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'b' ? '\b' : e == 'f' ? '\f' : e;
-        }
-        if (i < cap - 1) out[i++] = c;
-    }
-    out[i] = 0;
-    return TRUE;
-}
-
-static BOOL JBool(const char *obj, const char *key) {
-    const char *v = JField(obj, key);
-    return v && v[0] == 't';
-}
-
-static const char *JArr(const char *obj, const char *key) {
-    const char *v = JField(obj, key);
-    return v && *v == '[' ? v : NULL;
-}
-
-/* Next element of an array; advances `*it` past it. */
-static const char *JNext(const char **it) {
-    const char *p = *it;
-    while (*p == ' ' || *p == ',' || *p == '\r' || *p == '\n' || *p == '\t') p++;
-    if (*p != '{' && *p != '[' && *p != '"' && !(*p >= '0' && *p <= '9')) return NULL;
-    const char *start = p;
-    p = JSkip(p);
-    if (!p) return NULL;
-    *it = p;
-    return start;
-}
-
-static void CPYA(char *d, int cap, const char *s) {
-    int i = 0;
-    if (s) while (s[i] && i < cap - 1) { d[i] = s[i]; i++; }
-    d[i] = 0;
-}
-
-/* ---- one release ---- */
-typedef struct {
-    char tag[48], title[96], file[128], url[512], digest[72];
-    WCHAR wurl[512];   /* url as UTF-16: WinHTTP and the UI work in wide strings */
-    long long size;
-    BOOL pre;
-    Ver ver;
-} Rel;
-
-static BOOL RelParse(const char *doc, Rel *r) {
-    ZeroMemory(r, sizeof *r);
-    if (!JStr(JField(doc, "tag_name"), r->tag, sizeof r->tag)) return FALSE;
-    if (JBool(doc, "draft")) return FALSE;   /* never offered, never installed */
-    r->pre = JBool(doc, "prerelease");
-    JStr(JField(doc, "name"), r->title, sizeof r->title);
-    const char *arr = JArr(doc, "assets");
-    if (!arr) return FALSE;
-
-    int best = 0;
-    const char *it = arr + 1, *el;
-    while ((el = JNext(&it)) != NULL) {
-        char name[128], url[512];
-        if (!JStr(JField(el, "name"), name, sizeof name)) continue;
-        if (!JStr(JField(el, "browser_download_url"), url, sizeof url)) continue;
-        int len = (int)strlen(name);
-        if (len > 7 && !_stricmp(name + len - 7, ".sha256")) continue;   /* a sidecar is optional */
-        if (len < 5 || _stricmp(name + len - 4, ".exe")) continue;
-        /* Prefer the canonical name when a release carries more than one exe. */
-        int score = !_stricmp(name, "MiniDock.exe") ? 3 : !_strnicmp(name, "MiniDock", 8) ? 2 : 1;
-        if (score <= best) continue;
-        best = score;
-        r->digest[0] = 0;   /* a digest belongs to the asset it came with */
-        r->size = 0;
-        CPYA(r->file, sizeof r->file, name);
-        CPYA(r->url, sizeof r->url, url);
-        JStr(JField(el, "digest"), r->digest, sizeof r->digest);
-        const char *sz = JField(el, "size");
-        if (sz) r->size = strtoll(sz, NULL, 10);
-    }
-    if (!r->url[0]) return FALSE;
-    if (!MultiByteToWideChar(CP_UTF8, 0, r->url, -1, r->wurl, 512)) return FALSE;
-
-    /* The tag usually holds the version, but a rolling pre-release tags `dev` and keeps the
-       version in the asset name, so try all three places before giving up. */
-    if (!VerScan(r->tag, &r->ver) && !VerScan(r->file, &r->ver) && !VerScan(r->title, &r->ver)) return FALSE;
-    return TRUE;
-}
-
-/* ---- HTTP on WinHTTP ----
-   WinINet's URLDownloadToFile writes an error document to disk and reports success, so a 403
-   or a 404 used to look exactly like "this repository has no releases". WinHTTP reports the
-   status separately, applies the system proxy and can read the body without a temp file. */
-typedef BOOL (*UpdNetFn)(const WCHAR *url, DWORD cap, DWORD *status, char **body, DWORD *len);
-static BOOL UpdHttpGet(const WCHAR *url, DWORD cap, DWORD *status, char **body, DWORD *len);
-static UpdNetFn g_updNet = UpdHttpGet;   /* tests substitute this */
-
-typedef struct { HINTERNET s, c, r; } Http;
-
-static void HttpClose(Http *x) {
-    if (x->r) WinHttpCloseHandle(x->r);
-    if (x->c) WinHttpCloseHandle(x->c);
-    if (x->s) WinHttpCloseHandle(x->s);
-    x->r = x->c = x->s = NULL;
-}
-
-static BOOL HttpOpen(Http *x, const WCHAR *url, const WCHAR *hdr, int tmo) {
-    WCHAR host[256], path[3000];
-    URL_COMPONENTS uc;
-    ZeroMemory(x, sizeof *x);
-    ZeroMemory(&uc, sizeof uc);
-    uc.dwStructSize = sizeof uc;
-    uc.lpszHostName = host; uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path; uc.dwUrlPathLength = 3000;
-    if (!WinHttpCrackUrl(url, 0, 0, &uc)) return FALSE;
-    /* AUTOMATIC_PROXY honours the Windows proxy/PAC settings; older systems refuse it. */
-    x->s = WinHttpOpen(L"MiniDock-Updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
-    if (!x->s) x->s = WinHttpOpen(L"MiniDock-Updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
-    if (!x->s) return FALSE;
-    WinHttpSetTimeouts(x->s, tmo, tmo, tmo, tmo);
-    x->c = WinHttpConnect(x->s, host, (INTERNET_PORT)uc.nPort, 0);
-    if (!x->c) { HttpClose(x); return FALSE; }
-    x->r = WinHttpOpenRequest(x->c, L"GET", path, NULL, NULL, NULL,
-                              uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
-    if (!x->r) { HttpClose(x); return FALSE; }
-    if (hdr && hdr[0])
-        WinHttpAddRequestHeaders(x->r, hdr, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-    if (!WinHttpSendRequest(x->r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) ||
-        !WinHttpReceiveResponse(x->r, NULL)) { HttpClose(x); return FALSE; }
-    return TRUE;
-}
-
-static DWORD HttpStatus(Http *x) {
-    DWORD code = 0, len = sizeof code;
-    if (!WinHttpQueryHeaders(x->r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX)) return 0;
-    return code;
-}
-
-/* GET into memory. Returns FALSE only when the exchange failed; the status is the caller's
-   business, because 404 from /releases/latest is a normal answer, not an error. */
-static BOOL UpdHttpGet(const WCHAR *url, DWORD cap, DWORD *status, char **body, DWORD *len) {
-    Http x;
+static DWORD WINAPI UpdThread(LPVOID pp) {
+    WCHAR dir[MAX_PATH], tmp[MAX_PATH], url[220];
+    GetTempPathW(MAX_PATH, dir);
+    PathCombineW(tmp, dir, L"minidock_release.json");
+    DeleteFileW(tmp);
+    /* The releases collection includes prereleases; /releases/latest deliberately excludes them.
+       Parse the collection and select the highest semantic version allowed by the user's preference. */
+    wsprintfW(url, L"https://api.github.com/repos/wang01116/MiniDock/releases?per_page=20&_=%lu", GetTickCount());
+    HRESULT hr = URLDownloadToFileW(NULL, url, tmp, 0, NULL);
+    lstrcpyW(g_updUrl, GH_REPO L"/releases");
+    g_updNew = FALSE;
     char *buf = NULL;
-    DWORD have = 0, size = 0;
-    BOOL big = FALSE;
-    *status = 0; *body = NULL; *len = 0;
-    if (!HttpOpen(&x, url, UPD_HDR, UPD_TMO)) return FALSE;
-    *status = HttpStatus(&x);
-    for (;;) {
-        DWORD avail = 0, got = 0;
-        if (!WinHttpQueryDataAvailable(x.r, &avail) || !avail) break;
-        if (have + avail > cap) { big = TRUE; break; }
-        if (have + avail > size) {
-            DWORD want = size ? size : 8192;
-            while (want < have + avail) want *= 2;
-            char *nb = buf ? (char *)HeapReAlloc(GetProcessHeap(), 0, buf, want + 1)
-                           : (char *)HeapAlloc(GetProcessHeap(), 0, want + 1);
-            if (!nb) { big = TRUE; break; }
-            buf = nb; size = want;
-        }
-        if (!WinHttpReadData(x.r, buf + have, avail, &got) || !got) break;
-        have += got;
-    }
-    HttpClose(&x);
-    if (big) { if (buf) HeapFree(GetProcessHeap(), 0, buf); return FALSE; }
-    if (!buf) buf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 1);
-    if (!buf) return FALSE;
-    buf[have] = 0;
-    *body = buf; *len = have;
-    return TRUE;
-}
-
-/* GET straight to a file: the asset may be large and is hashed from disk afterwards. */
-static BOOL UpdHttpGetFile(const WCHAR *url, const WCHAR *dest, DWORD cap, DWORD *status, DWORD *got) {
-    Http x;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    BYTE *buf;
-    DWORD total = 0;
-    BOOL ok = FALSE;
-    *status = 0; *got = 0;
-    DeleteFileW(dest);
-    if (!HttpOpen(&x, url, NULL, UPD_TMO)) return FALSE;
-    *status = HttpStatus(&x);
-    buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, 65536);
-    if (buf && *status == 200)
-        h = CreateFileW(dest, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (buf && h != INVALID_HANDLE_VALUE) {
-        ok = TRUE;
-        while (ok) {
-            DWORD avail = 0, rd = 0, wr = 0;
-            if (!WinHttpQueryDataAvailable(x.r, &avail)) { ok = FALSE; break; }
-            if (!avail) break;
-            if (avail > 65536) avail = 65536;
-            if (!WinHttpReadData(x.r, buf, avail, &rd) || !rd) { ok = FALSE; break; }
-            if (total + rd > cap) { ok = FALSE; break; }
-            if (!WriteFile(h, buf, rd, &wr, NULL) || wr != rd) { ok = FALSE; break; }
-            total += rd;
-        }
-    }
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    if (buf) HeapFree(GetProcessHeap(), 0, buf);
-    HttpClose(&x);
-    if (!ok) { DeleteFileW(dest); return FALSE; }
-    *got = total;
-    return TRUE;
-}
-
-/* `https://<mirror>/` + `https://github.com/...`, or the original URL for direct access. */
-static void UpdJoin(WCHAR *out, int cap, const WCHAR *base, const WCHAR *url) {
-    lstrcpynW(out, base && base[0] ? base : L"", cap);
-    lstrcpynW(out + lstrlenW(out), url, cap - lstrlenW(out));
-}
-
-static void UpdName(const WCHAR *base, WCHAR *out, int cap) {
-    const WCHAR *p = base;
-    if (!p || !p[0]) { lstrcpynW(out, L"直连 GitHub", cap); return; }
-    if (!wcsncmp(p, L"https://", 8)) p += 8;
-    lstrcpynW(out, p, cap);
-    WCHAR *slash = wcsrchr(out, L'/');
-    if (slash) *slash = 0;
-}
-
-/* Time to first byte through a mirror, in ms, or -1. The asset is read for one chunk and
-   dropped: redirects and TLS are already paid for by the response headers, so this measures
-   exactly what the download will cost to start. */
-static int UpdProbe(const WCHAR *base, const WCHAR *target) {
-    WCHAR url[1600];
-    BYTE probe[1024];
-    DWORD got = 0;
-    ULONGLONG t0;
-    int ms;
-    Http x;
-    UpdJoin(url, 1600, base, target);
-    t0 = GetTickCount64();
-    if (!HttpOpen(&x, url, NULL, UPD_PROBE_TMO)) return -1;
-    DWORD st = HttpStatus(&x);
-    BOOL ok = (st == 200 || st == 206) && WinHttpReadData(x.r, probe, sizeof probe, &got) && got > 0;
-    ms = (int)(GetTickCount64() - t0);
-    HttpClose(&x);
-    return ok ? ms : -1;
-}
-
-/* Candidates, fastest first. Probing stops at the first mirror that answers quickly enough;
-   direct github.com is always appended as the last resort, unprobed, because a probe that
-   fails is not proof that a download would. */
-static int UpdCandidates(const WCHAR *target, WCHAR cand[][64], int max) {
-    int ms[UPD_MIRRORS + 1], n = 0;
-    ULONGLONG t0 = GetTickCount64();
-    for (int i = 0; i < UPD_MIRRORS && n < max; i++) {
-        int t;
-        if (n && GetTickCount64() - t0 > UPD_PROBE_BUDGET) break;
-        t = UpdProbe(g_updMirror[i], target);
-        if (t < 0) continue;
-        lstrcpynW(cand[n], g_updMirror[i], 64);
-        ms[n++] = t;
-        if (t <= UPD_FAST_MS) break;
-    }
-    for (int i = 1; i < n; i++) {   /* insertion sort: the list is at most six long */
-        WCHAR key[64];
-        int km = ms[i], j = i - 1;
-        lstrcpynW(key, cand[i], 64);
-        while (j >= 0 && ms[j] > km) { lstrcpynW(cand[j + 1], cand[j], 64); ms[j + 1] = ms[j]; j--; }
-        lstrcpynW(cand[j + 1], key, 64);
-        ms[j + 1] = km;
-    }
-    if (n < max) { cand[n][0] = 0; n++; }
-    return n;
-}
-
-/* ---- release lookup ---- */
-static BOOL UpdNewest(const char *arr, Rel *best) {
-    const char *it = arr + 1, *el;
-    BOOL any = FALSE;
-    while ((el = JNext(&it)) != NULL) {
-        Rel r;
-        if (!RelParse(el, &r) || r.pre) continue;   /* pre-releases are not a stable upgrade */
-        if (!any || VerNewer(&r.ver, &best->ver)) { *best = r; any = TRUE; }
-    }
-    return any;
-}
-
-static BOOL UpdFetch(Rel *out, WCHAR *msg, int mcap) {
-    char *body = NULL;
-    DWORD len = 0, st = 0;
-    BOOL got = g_updNet(UPD_LATEST, UPD_SMALL_CAP, &st, &body, &len);
-
-    if (got && st == 200) {
-        BOOL ok = RelParse(body, out);
-        HeapFree(GetProcessHeap(), 0, body);
-        if (ok) return TRUE;
-        lstrcpynW(msg, L"GitHub 返回的版本信息无法解析，请稍后再试。", mcap);
-        return FALSE;
-    }
-    if (body) HeapFree(GetProcessHeap(), 0, body);
-    body = NULL;
-
-    if (!got) {
-        lstrcpynW(msg, L"检查失败：无法连接 GitHub，请检查网络后重试。", mcap);
-        return FALSE;
-    }
-    /* Anonymous GitHub API calls are capped per hour; say so instead of blaming the repo. */
-    if (st == 403 || st == 429) {
-        wsprintfW(msg, L"GitHub 接口限流（匿名请求每小时 60 次，HTTP %u），请稍后再试。", st);
-        return FALSE;
-    }
-    /* 404 on /releases/latest means "no *stable* release" — after a cleanup, or while the
-       project only publishes pre-releases. That is a state, not an error: look at the list. */
-    if (st != 404) {
-        wsprintfW(msg, L"检查失败：GitHub 返回 HTTP %u，请稍后再试。", st);
-        return FALSE;
-    }
-    if (!g_updNet(UPD_LIST, UPD_SMALL_CAP, &st, &body, &len) || st != 200) {
-        if (body) HeapFree(GetProcessHeap(), 0, body);
-        lstrcpynW(msg, L"检查失败：无法读取 GitHub 的版本列表，请稍后再试。", mcap);
-        return FALSE;
-    }
-    BOOL any = UpdNewest(body, out);
-    HeapFree(GetProcessHeap(), 0, body);
-    if (!any) {
-        lstrcpynW(msg, L"GitHub 上还没有可用的正式版本。", mcap);
-        return FALSE;
-    }
-    return TRUE;
-}
-
-/* ---- staging and swap ---- */
-static void WCAT(WCHAR *out, int cap, const WCHAR *s) {
-    int n = lstrlenW(out);
-    if (n < cap - 1) lstrcpynW(out + n, s, cap - n);
-}
-
-static BOOL WriteAnsiFile(const WCHAR *path, const WCHAR *text) {
-    int need = WideCharToMultiByte(CP_ACP, 0, text, -1, NULL, 0, NULL, NULL);
-    if (need <= 1) return FALSE;
-    char *buf = (char *)HeapAlloc(GetProcessHeap(), 0, need);
-    if (!buf) return FALSE;
-    /* A .cmd is read in the console code page, so write it in CP_ACP, not UTF-8 or UTF-16. */
-    BOOL ok = FALSE;
-    if (WideCharToMultiByte(CP_ACP, 0, text, -1, buf, need, NULL, NULL) == need) {
-        HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD n = 0;
+    if (SUCCEEDED(hr)) {
+        HANDLE h = CreateFileW(tmp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) {
-            DWORD wr = 0;
-            ok = WriteFile(h, buf, (DWORD)(need - 1), &wr, NULL) && wr == (DWORD)(need - 1);
+            DWORD sz = GetFileSize(h, NULL);
+            if (sz > 0 && sz < 4 * 1024 * 1024) { buf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz + 1); if (buf) ReadFile(h, buf, sz, &n, NULL); }
             CloseHandle(h);
         }
     }
-    HeapFree(GetProcessHeap(), 0, buf);
-    if (!ok) DeleteFileW(path);
-    return ok;
-}
-
-/* Next to the exe when that folder is writable, so the swap is a move inside one volume;
-   %TEMP% otherwise (a read-only install folder, a locked profile). */
-static void UpdStagePath(WCHAR *out, int cap) {
-    WCHAR dir[MAX_PATH], probe[MAX_PATH];
-    GetModuleFileNameW(NULL, dir, MAX_PATH);
-    WCHAR *slash = wcsrchr(dir, L'\\');
-    if (slash) slash[1] = 0;
-    BOOL ok = FALSE;
-    if (dir[0]) {
-        PathCombineW(probe, dir, L"minidock-write-test.tmp");
-        HANDLE h = CreateFileW(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
-        if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); DeleteFileW(probe); ok = TRUE; }
-    }
-    if (!ok) GetTempPathW(MAX_PATH, dir);
-    PathCombineW(out, dir, L"MiniDock.update.exe");
-    if (cap > 0) out[cap - 1] = 0;
-}
-
-/* The swap script.
-     - waits for this process to disappear: Windows keeps a running image locked;
-     - retries the move, because an indexer or an antivirus may hold the file for a moment;
-     - starts the new exe and deletes itself. If the move never succeeds the old exe is
-       untouched and the next launch is simply the previous version.
-   No parenthesised blocks: `%n%` inside one would be expanded before the counter changes. */
-static void UpdScript(WCHAR *out, int cap, const WCHAR *stage, const WCHAR *target, const WCHAR *name) {
-    out[0] = 0;
-    WCAT(out, cap, L"@echo off\r\nsetlocal\r\nset n=0\r\n:wait\r\n");
-    WCAT(out, cap, L"tasklist /FI \"IMAGENAME eq ");
-    WCAT(out, cap, name);
-    WCAT(out, cap, L"\" 2>nul | find /I \"");
-    WCAT(out, cap, name);
-    WCAT(out, cap, L"\" >nul\r\nif errorlevel 1 goto gone\r\nping -n 2 127.0.0.1 >nul\r\n");
-    WCAT(out, cap, L"set /a n+=1\r\nif %n% geq 60 goto end\r\ngoto wait\r\n:gone\r\nset n=0\r\n:mv\r\nmove /Y \"");
-    WCAT(out, cap, stage);
-    WCAT(out, cap, L"\" \"");
-    WCAT(out, cap, target);
-    WCAT(out, cap, L"\" >nul 2>nul\r\nif not errorlevel 1 goto run\r\nset /a n+=1\r\n");
-    WCAT(out, cap, L"if %n% geq 20 goto end\r\nping -n 2 127.0.0.1 >nul\r\ngoto mv\r\n:run\r\nstart \"\" \"");
-    WCAT(out, cap, target);
-    WCAT(out, cap, L"\"\r\n:end\r\ndel \"%~f0\"\r\n");
-}
-
-/* ---- verification ----
-   The digest comes from the API answer over TLS, so a mirror cannot substitute a different
-   executable: it would have to also change api.github.com's answer. */
-enum { VER_OK, VER_SIZE, VER_HASH, VER_READ, VER_NOTEXE };
-
-static BOOL PeHeader(const WCHAR *file) {
-    char mz[2] = { 0, 0 };
-    DWORD got = 0;
-    HANDLE h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    BOOL ok = ReadFile(h, mz, 2, &got, NULL) && got == 2 && mz[0] == 'M' && mz[1] == 'Z';
-    CloseHandle(h);
-    return ok;
-}
-
-static int UpdVerify(const WCHAR *file, const Rel *r, DWORD got) {
-    BYTE h[32];
-    char hex[65];
-    if (r->size > 0 && (long long)got != r->size) return VER_SIZE;
-    if (!ShaFile(file, h)) return VER_READ;
-    ShaHex(h, hex);
-    if (r->digest[0]) {
-        const char *want = r->digest;
-        if (!_strnicmp(want, "sha256:", 7)) want += 7;
-        return _stricmp(want, hex) ? VER_HASH : VER_OK;
-    }
-    /* Assets uploaded before GitHub published digests have no anchor; a valid PE header
-       plus the API-reported size is the most that can be proven without one. */
-    return PeHeader(file) ? VER_OK : VER_NOTEXE;
-}
-
-/* Download through the first candidate whose bytes match the release, and only then move it
-   into place. A mirror that answers quickly but serves the wrong file loses to the next one
-   instead of aborting the update. */
-static BOOL UpdStage(const Rel *rel, WCHAR *stage, int scap, WCHAR *via, int vcap, WCHAR *msg, int mcap) {
-    WCHAR part[MAX_PATH], cand[UPD_MIRRORS + 1][64], url[1600];
-    int nc, rc = VER_OK, reached = 0;
-    UpdStagePath(stage, scap);
-    lstrcpynW(part, stage, MAX_PATH);
-    WCAT(part, MAX_PATH, L".part");
-    nc = UpdCandidates(rel->wurl, cand, UPD_MIRRORS + 1);
-    for (int i = 0; i < nc; i++) {
-        DWORD st = 0, got = 0;
-        UpdJoin(url, 1600, cand[i], rel->wurl);
-        if (!UpdHttpGetFile(url, part, UPD_BIG_CAP, &st, &got) || st != 200) continue;
-        reached++;
-        rc = UpdVerify(part, rel, got);
-        if (rc == VER_OK) {
-            DeleteFileW(stage);
-            if (MoveFileExW(part, stage, MOVEFILE_REPLACE_EXISTING)) {
-                UpdName(cand[i], via, vcap);
-                return TRUE;
+    DeleteFileW(tmp);
+    if (!buf) lstrcpyW(g_updText, L"检查失败：无法连接 GitHub，请检查网络后重试。");
+    else {
+        char bestTag[64] = "", bestUrl[300] = "";
+        BOOL bestPre = FALSE;
+        char *obj = buf;
+        /* Walk every release object. The collection endpoint includes prereleases; filter them only
+           when the user's explicit preference is off, and choose the highest semantic version. */
+        while ((obj = strchr(obj, '{')) != NULL) {
+            char *end = JsonObjectEnd(obj);
+            if (!end) break;
+            char tag[64] = "", url8[300] = "";
+            BOOL pre = JsonGetBool(obj, end, "prerelease");
+            if (JsonGetString(obj, end, "tag_name", tag, sizeof tag) &&
+                JsonGetString(obj, end, "html_url", url8, sizeof url8) &&
+                (cfg.updPre || !pre) &&
+                (!bestTag[0] || VerCompare(tag, bestTag) > 0)) {
+                lstrcpynA(bestTag, tag, sizeof bestTag);
+                lstrcpynA(bestUrl, url8, sizeof bestUrl);
+                bestPre = pre;
             }
+            obj = end + 1;
         }
-        DeleteFileW(part);
-    }
-    if (!reached) lstrcpynW(msg, L"下载失败：所有下载通道都不可用，请检查网络。", mcap);
-    else if (rc == VER_HASH) lstrcpynW(msg, L"下载失败：SHA-256 与发布信息不一致，已放弃覆盖。", mcap);
-    else if (rc == VER_SIZE) lstrcpynW(msg, L"下载失败：文件不完整，已放弃覆盖。", mcap);
-    else if (rc == VER_NOTEXE) lstrcpynW(msg, L"下载失败：得到的文件不是可执行程序。", mcap);
-    else lstrcpynW(msg, L"下载失败：无法读取下载的文件。", mcap);
-    return FALSE;
-}
-
-/* ---- worker ---- */
-enum { UPD_CHECK = 1, UPD_DOWNLOAD = 2 };
-
-static DWORD WINAPI UpdThread(LPVOID p) {
-    int mode = (int)(INT_PTR)p;
-    WCHAR msg[220];
-    Rel rel;
-    Ver cur;
-    msg[0] = 0;
-    g_updNew = FALSE;
-
-    /* on failure msg already holds the reason */
-    if (UpdFetch(&rel, msg, 220)) {
-        UpdCur(&cur);
-        if (!VerNewer(&rel.ver, &cur)) {
-            wsprintfW(msg, L"已是最新版本（当前 " APPVER L"）。");
-        } else if (mode == UPD_CHECK) {
-            g_updNew = TRUE;
-            wsprintfW(msg, L"发现新版本 %s（当前 " APPVER L"）。点击“下载并校验更新”。", rel.ver.text);
-        } else {
-            WCHAR stage[MAX_PATH], via[64];
-            if (UpdStage(&rel, stage, MAX_PATH, via, 64, msg, 220)) {
-                lstrcpynW(g_updStage, stage, MAX_PATH);
-                g_updReady = TRUE;
+        if (bestUrl[0]) MultiByteToWideChar(CP_UTF8, 0, bestUrl, -1, g_updUrl, 320);
+        if (!bestTag[0]) lstrcpyW(g_updText, cfg.updPre ? L"暂无可用版本（仓库还没有已发布的正式版或预发布版）。" : L"暂无正式稳定版；可在设置中开启预发布版本检查。" );
+        else {
+            WCHAR wt[64];
+            MultiByteToWideChar(CP_UTF8, 0, bestTag, -1, wt, 64);
+            char cur[32];
+            WideCharToMultiByte(CP_UTF8, 0, APPVER, -1, cur, sizeof cur, NULL, NULL);
+            if (VerCompare(bestTag, cur) > 0) {
                 g_updNew = TRUE;
-                wsprintfW(msg, L"已下载 %s 并通过 SHA-256 校验（%s），点击“重启并完成更新”。", rel.ver.text, via);
+                wsprintfW(g_updText, bestPre ? L"发现新预发布版本 %s（当前 " APPVER L"）。点击下面的“前往下载”体验测试版。" : L"发现新稳定版本 %s（当前 " APPVER L"）。点击下面的“前往下载”。", wt);
+            } else {
+                wsprintfW(g_updText, bestPre ? L"当前已是最新版本（当前 " APPVER L"；最新预发布版为 %s）。" : L"已是最新版本（当前 " APPVER L"；最新稳定版为 %s）。", wt);
             }
         }
+        HeapFree(GetProcessHeap(), 0, buf);
     }
-    if (msg[0]) lstrcpynW(g_updText, msg, 220);
     InterlockedExchange(&g_updBusy, 0);
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_UPD, g_updAuto, 0);
     return 0;
 }
 
-static void StartUpdate(const WCHAR *first, int mode) {
-    if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) return;
-    lstrcpynW(g_updText, first, 220);
-    HANDLE t = CreateThread(NULL, 0, UpdThread, (LPVOID)(INT_PTR)mode, 0, NULL);
-    if (t) CloseHandle(t);
-    else InterlockedExchange(&g_updBusy, 0);
-}
-
 static void StartUpdateCheck(BOOL autoMode) {
+    if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) return;
     g_updAuto = autoMode;
-    StartUpdate(L"正在检查更新…", UPD_CHECK);
-}
-
-static void StartUpdateDownload(void) {
-    g_updAuto = FALSE;
-    StartUpdate(L"正在测速选择下载通道…", UPD_DOWNLOAD);
-}
-
-/* ---- swap and restart ---- */
-static BOOL ApplyUpdate(void) {
-    WCHAR target[MAX_PATH], script[MAX_PATH], tmp[MAX_PATH], body[2400], cmd[MAX_PATH + 32], name[64];
-    const WCHAR *slash;
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-
-    if (g_updBusy) {
-        lstrcpynW(g_updText, L"正在检查或下载更新，请稍候。", 220);
-        return FALSE;
-    }
-    if (!g_updReady) {
-        lstrcpynW(g_updText, L"还没有下载好的更新，请先点击“下载并校验更新”。", 220);
-        return FALSE;
-    }
-    if (GetFileAttributesW(g_updStage) == INVALID_FILE_ATTRIBUTES) {
-        g_updReady = FALSE;
-        lstrcpynW(g_updText, L"更新文件已不在原位，请重新下载。", 220);
-        return FALSE;
-    }
-    GetModuleFileNameW(NULL, target, MAX_PATH);
-    slash = wcsrchr(target, L'\\');
-    lstrcpynW(name, slash ? slash + 1 : target, 64);
-    GetTempPathW(MAX_PATH, tmp);
-    PathCombineW(script, tmp, L"minidock-update.cmd");
-    UpdScript(body, 2400, g_updStage, target, name);
-    if (!WriteAnsiFile(script, body)) {
-        lstrcpynW(g_updText, L"无法写入更新脚本，请检查临时目录权限。", 220);
-        return FALSE;
-    }
-    wsprintfW(cmd, L"cmd.exe /C \"\"%s\"\"", script);
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    ZeroMemory(&pi, sizeof pi);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        DeleteFileW(script);
-        lstrcpynW(g_updText, L"无法启动更新进程，请稍后重试。", 220);
-        return FALSE;
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    lstrcpynW(g_updText, L"正在重启以完成更新…", 220);
-    DestroyWindow(g_hwnd);   /* the script waits for this exit, then swaps the exe */
-    return TRUE;
+    lstrcpyW(g_updText, L"正在检查更新…");
+    HANDLE t = CreateThread(NULL, 0, UpdThread, NULL, 0, NULL);
+    if (t) CloseHandle(t); else InterlockedExchange(&g_updBusy, 0);
 }
 
 /* ======================= dock window ======================= */
@@ -13551,19 +16122,63 @@ static void ShowWidgetPopup(int id) {
     case W_MODE: ShowModeMenu(); break;
     case W_TRAY: TrayOpen(); break;
     case W_POWER: ShowPowerMenu(); break;
+    case W_BATT: ShowBattPopup(); break;
+    case W_IME: ToggleIme(); break;
     }
 }
+static int g_widgetHubSelected = -1;
+typedef struct { int id[W_N], n, hover, drag, moved; } WidgetHubU;
+static void WidgetHubDraw(PopCtx *c, GpGraphics *g) {
+    WidgetHubU *u = (WidgetHubU *)c->u;
+    static const WCHAR *names[W_N] = { L"时间与日期", L"通知", L"控制中心", L"资源监视器", L"计时器 / 待办", L"专注模式", L"系统托盘", L"电源", L"电池健康", L"输入法" };
+    ARGB tc = g_dark ? ARGBC(245,242,242,248) : ARGBC(245,30,32,40);
+    ARGB sub = g_dark ? ARGBC(135,210,212,222) : ARGBC(125,70,72,82);
+    DrawCentered(g, L"小组件（拖动可排序）", g_fontBold, (float)PM, (float)PM + Sc(4), (float)c->W - 2*PM, Sc(28), tc);
+    for (int i=0; i<u->n; i++) {
+        float y = (float)PM + Sc(36) + i*Sc(42);
+        ARGB bg = i == u->hover ? (g_dark ? ARGBC(76,255,255,255) : ARGBC(38,0,0,0)) : (g_dark ? ARGBC(34,255,255,255) : ARGBC(15,0,0,0));
+        FillRR(g,bg,(float)PM+Sc(6),y,(float)c->W-2*PM-Sc(12),Sc(36),Sc(9));
+        DrawTextBox(g,names[u->id[i]],g_font,(float)PM+Sc(18),y+Sc(7),(float)c->W-2*PM-Sc(42),Sc(22),tc,TRUE);
+        DrawTextBoxR(g,L"⠿",g_font,(float)PM+Sc(8),y+Sc(6),Sc(22),Sc(22),sub);
+    }
+}
+static int WidgetHubHit(WidgetHubU *u, int y) {
+    int top = PM + Sc(36), row = Sc(42);
+    int k = (y - top) / (row > 0 ? row : 1);
+    return (y >= top && k >= 0 && k < u->n) ? k : -1;
+}
+static void WidgetHubMove(PopCtx *c, int x, int y) {
+    WidgetHubU *u = (WidgetHubU *)c->u;
+    int hv = WidgetHubHit(u,y);
+    u->hover = hv;
+    if (GetCapture() && u->drag < 0 && hv >= 0) u->drag = hv;
+    if (GetCapture() && u->drag >= 0 && hv >= 0 && hv != u->drag) {
+        int a=u->id[u->drag], b=u->id[hv];
+        WidgetOrderSwap(a,b);
+        int t=u->id[u->drag]; u->id[u->drag]=u->id[hv]; u->id[hv]=t;
+        u->drag=hv; u->moved=1;
+    }
+}
+static void WidgetHubUp(PopCtx *c, int x, int y) {
+    WidgetHubU *u = (WidgetHubU *)c->u;
+    int hv=WidgetHubHit(u,y);
+    c->done=1;
+    if (!u->moved && hv>=0 && hv<u->n) g_widgetHubSelected=u->id[hv];
+}
 static void ShowWidgetHub(void) {
-    CmItem m[W_N]; int n = 0;
-    static const WCHAR *names[W_N] = { L"时间与日期", L"通知", L"控制中心", L"资源监视器", L"计时器 / 待办", L"专注模式", L"系统托盘", L"电源" };
-    for (int k = 0; k < g_wn; k++) n = CmAdd(m, n, 100 + g_wk[k], names[g_wk[k]], 0);
-    if (!n) return;
-    /* All enabled widgets share the compact launcher anchor on side docks. */
-    RECT a = g_wScr[g_wk[0]];
-    for (int k = 0; k < g_wn; k++) g_wScr[g_wk[k]] = a;
-    POINT p; GetCursorPos(&p); gMenuOpen = TRUE; ClosePreview();
-    int r = ShowMenu(m, n, p.x, p.y); gMenuOpen = FALSE; gLastNear = GetTickCount();
-    if (r >= 100 && r < 100 + W_N) ShowWidgetPopup(r - 100);
+    if (GetTickCount() - g_popupClosedTick < 350) return;
+    WidgetHubU *u = (WidgetHubU *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(WidgetHubU));
+    PopCtx *c = (PopCtx *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PopCtx));
+    if (!u || !c) { if (u) HeapFree(GetProcessHeap(),0,u); if (c) HeapFree(GetProcessHeap(),0,c); return; }
+    g_widgetHubSelected=-1;
+    u->hover=-1; u->drag=-1; u->n=g_wn;
+    for (int i=0;i<g_wn;i++) u->id[i]=g_wk[i];
+    c->u=u; c->draw=WidgetHubDraw; c->mv=WidgetHubMove; c->up=WidgetHubUp;
+    int hh=PM*2+Sc(36)+u->n*Sc(42)+Sc(8);
+    PopRun(&g_wScr[g_wk[0]], Sc(260), hh, c);
+    int selected=g_widgetHubSelected; g_widgetHubSelected=-1;
+    HeapFree(GetProcessHeap(),0,c); HeapFree(GetProcessHeap(),0,u);
+    if (selected>=0) { g_popupClosedTick=0; ShowWidgetPopup(selected); }
 }
 
 static void ShowWidgetMenu(int id) {
@@ -13581,9 +16196,13 @@ static void ShowWidgetMenu(int id) {
     int r = ShowMenu(m, n, p.x, p.y);
     gMenuOpen = FALSE;
     gLastNear = GetTickCount();
-    if (r == 1) { if (id == W_CLOCK) cfg.clock = 0; else if (id == W_CC) cfg.ctrlCenter = 0; else if (id == W_RES) cfg.resMon = 0; else if (id == W_TOOL) cfg.toolW = 0; else if (id == W_MODE) cfg.modeW = 0; else if (id == W_TRAY) cfg.trayW = 0; else if (id == W_POWER) cfg.powerW = 0; else cfg.notifyW = 0; }
+    if (r == 1) { if (id == W_CLOCK) cfg.clock = 0; else if (id == W_CC) cfg.ctrlCenter = 0; else if (id == W_RES) cfg.resMon = 0; else if (id == W_TOOL) cfg.toolW = 0; else if (id == W_MODE) cfg.modeW = 0; else if (id == W_TRAY) cfg.trayW = 0; else if (id == W_POWER) cfg.powerW = 0; else if (id == W_BATT) cfg.battW = 0; else cfg.notifyW = 0; }
     else if (r == 2) cfg.wSide = !cfg.wSide;
-    else if (r == 3) cfg.wOrder = !cfg.wOrder;
+    else if (r == 3 && g_wn > 1) {
+        int pos = -1;
+        for (int k = 0; k < g_wn; k++) if (g_wk[k] == id) { pos = k; break; }
+        if (pos >= 0) WidgetOrderSwap(id, g_wk[(pos + 1) % g_wn]);
+    }
     else if (r == 5) cfg.wideMask ^= (1 << id);
     else if (r == 4) { ShowSettings(4); Kick(); return; }
     if (r) ApplySettings();
@@ -13656,13 +16275,13 @@ static void OnAutoHide(void) {
            aiming. Only FsWatch's deliberate peek, or Ctrl+Alt+D, may bring the dock out. */
         if (gFsPeek || (gSummonTick && now - gSummonTick < SUMMON_MS)) {
             gLastNear = now;
-            if (gHideTgt) { gHideTgt = 0; Kick(); }
+            if (gHideTgt) { gHideTgt = 0; if (cfg.bgMode == 2 && !EcoActive()) UpdateFrost(); Kick(); }
         }
         return;
     }
     if (gSummonTick && now - gSummonTick < SUMMON_MS) {   /* the hotkey just summoned it: keep it out */
         gLastNear = now;
-        if (gHideTgt) { gHideTgt = 0; Kick(); }
+        if (gHideTgt) { gHideTgt = 0; if (cfg.bgMode == 2 && !EcoActive()) UpdateFrost(); Kick(); }
         return;
     }
     BOOL edgeHit = FALSE;
@@ -13676,7 +16295,7 @@ static void OnAutoHide(void) {
     BOOL near_ = gHideTgt ? edgeHit : CursorNearDock(p);
     if (near_ || gMenuOpen || dragging || gapIdx >= 0 || g_pv) {
         gLastNear = now;
-        if (gHideTgt) { gHideTgt = 0; Kick(); }
+        if (gHideTgt) { gHideTgt = 0; if (cfg.bgMode == 2 && !EcoActive()) UpdateFrost(); Kick(); }
         return;
     }
     if (cfg.mode == 2) {
@@ -13687,7 +16306,7 @@ static void OnAutoHide(void) {
         oc.bar.right = oc.bar.left + (int)bw; oc.bar.bottom = oc.bar.top + (int)bh;
         oc.hit = FALSE;
         EnumWindows(OvProc, (LPARAM)&oc);
-        if (!oc.hit) { if (gHideTgt) { gHideTgt = 0; Kick(); } gLastNear = now; return; }
+        if (!oc.hit) { if (gHideTgt) { gHideTgt = 0; if (cfg.bgMode == 2 && !EcoActive()) UpdateFrost(); Kick(); } gLastNear = now; return; }
     }
     if (!gHideTgt && now - gLastNear > 520) { gHideTgt = 1; hover = FALSE; mouseU = -1; Kick(); }
 }
@@ -13719,7 +16338,7 @@ static void OnHoverTimer(HWND h) {
         GetWindowRect(g_pv, &pr);
         BOOL inPv = PtInRect(&pr, p);
         if (!inPv && !(hover && hot == pvItem)) ClosePreview();
-    } else if (cfg.preview && hover && hot >= 0 && !gMenuOpen && !dragging && hot < nItems && (HasWinKey(&items[hot]) || (items[hot].type == T_URL && items[hot].appmode)) && items[hot].running && items[hot].type != T_WIN && GetTickCount() - g_hotTick > 450) {
+    } else if (cfg.preview && !EcoActive() && hover && hot >= 0 && !gMenuOpen && !dragging && hot < nItems && (HasWinKey(&items[hot]) || (items[hot].type == T_URL && items[hot].appmode)) && items[hot].running && items[hot].type != T_WIN && GetTickCount() - g_hotTick > 450) {
         ShowPreview(hot);
     }
     if (!hover && !g_pv) KillTimer(h, T_HOVER);
@@ -13755,6 +16374,18 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
         float u, v;
         ToLogical((float)x, (float)y, &u, &v);
+        if (GetCapture() == h && g_widgetPress >= 0 && !sepDrag) {
+            if (g_widgetDrag < 0 && (abs(x - g_widgetDown.x) > 7 || abs(y - g_widgetDown.y) > 7)) { g_widgetDrag = g_widgetPress; g_widgetWasDragged = TRUE; }
+            if (g_widgetDrag >= 0) {
+                int target = WidgetAt(u, v);
+                if (target >= 0 && target != W_HUB && target != g_widgetDrag) {
+                    int moving = g_widgetDrag;
+                    WidgetOrderSwap(moving, target);
+                    g_widgetDrag = moving; g_widgetWasDragged = TRUE; Kick();
+                }
+                return 0;
+            }
+        }
         if (sepDrag) {   /* drag the separator up/down to resize (fine steps, no idle flicker) */
             POINT sp;
             GetCursorPos(&sp);   /* screen coordinates: the dock window moves/grows while scaling, client coordinates would feed back */
@@ -13786,7 +16417,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             TrackMouseEvent(&te);
         }
         if (GetCapture() == h && pressIdx >= 0) {
-            if (!dragging && !cfg.lock && (abs(x - pressPt.x) > 9 || abs(y - pressPt.y) > 9) && !(items[pressIdx].temp && items[pressIdx].type == T_SEP) && items[pressIdx].type != T_WIN && items[pressIdx].type != T_TRAY) {
+            if (!dragging && !cfg.lock && (abs(x - pressPt.x) > 9 || abs(y - pressPt.y) > 9) && !(items[pressIdx].temp && items[pressIdx].type == T_SEP) && items[pressIdx].type != T_WIN) {
                 dragging = TRUE; dragIdx = pressIdx; ClosePreview();
             }
             if (dragging) {
@@ -13837,6 +16468,9 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ToLogical((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), &u, &v);
         pressIdx = HitIndex(u, v);
         pressW = pressIdx < 0 ? WidgetAt(u, v) : -1;
+        g_widgetPress = (pressW >= 0 && pressW != W_HUB && Horiz()) ? pressW : -1;
+        g_widgetDrag = -1; g_widgetWasDragged = FALSE;
+        g_widgetDown.x = GET_X_LPARAM(l); g_widgetDown.y = GET_Y_LPARAM(l);
         pressKey = 0; pressName[0] = 0;
         if (pressIdx >= 0) {
             pressKey = Fnv(items[pressIdx].path);
@@ -13867,6 +16501,8 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         BOOL was = dragging;
         int pi = pressIdx, pw = pressW;
+        BOOL widgetDragged = g_widgetWasDragged;
+        g_widgetPress = -1; g_widgetDrag = -1; g_widgetWasDragged = FALSE;
         pressIdx = -1; pressW = -1;
         if (was) EndDrag(TRUE);   /* commit first: ReleaseCapture() would otherwise cancel the drag via WM_CAPTURECHANGED */
         if (GetCapture() == h) ReleaseCapture();
@@ -13886,8 +16522,8 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                name, so launch that item as long as it is still the same one. */
             (void)u; (void)v;
             if (pi < nItems && Fnv(items[pi].path) == pressKey && !lstrcmpW(items[pi].name, pressName))
-                { ClosePreview(); LaunchItem(pi, (w & MK_SHIFT) != 0); } /* use this click's modifiers, not stale keyboard-queue state */
-        } else if (pw >= 0) {   /* a widget: clock -> calendar, bell -> notification list */
+                { ClosePreview(); LaunchItem(pi, GetKeyState(VK_SHIFT) < 0); }
+        } else if (pw >= 0 && !widgetDragged) {   /* a widget: click opens it; drag reorders it */
             float u, v;
             ToLogical((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), &u, &v);
             if (WidgetAt(u, v) == pw) { ClosePreview(); if (pw == W_HUB) ShowWidgetHub(); else ShowWidgetPopup(pw); }
@@ -13902,6 +16538,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CAPTURECHANGED:
+        g_widgetPress = -1; g_widgetDrag = -1; g_widgetWasDragged = FALSE;
         if (dragging) EndDrag(FALSE);
         return 0;
     case WM_RBUTTONUP: {
@@ -13926,6 +16563,34 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         } else if (w == T_SCAN) {
             KillTimer(h, T_SCAN);
             SetTimer(h, T_SCAN, 3500, NULL);
+            {   /* 多显示器：Dock 可跟随鼠标所在显示器（开启后任意屏幕都能唤出） */
+                if (cfg.monFollow) {
+                    POINT mp;
+                    GetCursorPos(&mp);
+                    HMONITOR hm = MonitorFromPoint(mp, MONITOR_DEFAULTTOPRIMARY);
+                    int idx = -1;
+                    for (int i = 0; i < g_nmon; i++) if (g_mons[i] == hm) idx = i;
+                    int cur = (g_monOverride >= 0) ? g_monOverride : cfg.monitor;
+                    if (idx >= 0 && idx != cur) {
+                        g_monOverride = idx;
+                        UpdateGeometry();
+                        SbTick();
+                    }
+                } else if (g_monOverride >= 0) {
+                    g_monOverride = -1;
+                    UpdateGeometry();
+                    SbTick();
+                }
+            }
+            /* 空闲时定期归还工作集：没有动画、没有菜单展开时进行，避免动画期间抖动 */
+            {
+                static DWORD lastTrim;
+                if (!g_animBusy && !gMenuOpen && GetTickCount() - lastTrim > 15000) {
+                    lastTrim = GetTickCount();
+                    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+                    EmptyWorkingSet(GetCurrentProcess());
+                }
+            }
             if (cfg.hotkey && !g_hkReg) EnsureHotkey();
             {   /* low battery: switch the high-cost effects off automatically, restore them when charging */
                 static BOOL autoEco;
@@ -13969,7 +16634,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (cfg.taskHide != 0 || (cfg.reserve && cfg.mode == 0)) ApplyWorkArea();   /* self-heal the work area */
             GrpBarSync();
             if (!gFsTgt) {
-                ScanRunning();
+                if (!EcoActive()) ScanRunning();  /* pause EnumWindows / thumbnail refresh while eco mode is active */
                 if (!gMenuOpen && !gLpOpen && !g_grpWnd && !g_pv) SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
@@ -13982,7 +16647,10 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (zoom != lastZoom) { lastZoom = zoom; UpdateGeometry(); SbTick(); }
             }
         }
-        else if (w == T_FROST) { if (UpdateFrost()) Kick(); SetTimer(h, T_FROST, (UINT)(cfg.frostHold < 1 ? 1 : cfg.frostHold > 10 ? 10 : cfg.frostHold) * 1000, NULL); }
+        else if (w == T_FROST) {
+            if (EcoActive()) KillTimer(h, T_FROST);
+            else { if (UpdateFrost()) Kick(); SetTimer(h, T_FROST, (UINT)(cfg.frostHold < 1 ? 1 : cfg.frostHold > 10 ? 10 : cfg.frostHold) * 1000, NULL); }
+        }
         else if (w == T_HIDE) OnAutoHide();
         else if (w == T_HOVER) OnHoverTimer(h);
         else if (w == T_SAVE) { KillTimer(h, T_SAVE); SaveNow(); }
@@ -13992,6 +16660,8 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!g_dtOver) { gapIdx = -1; mergeT = -1; g_dtActive = FALSE; g_gapCand = -2; Kick(); }
         }
         else if (w == T_CLOCK) Kick();
+        else if (w == T_PRECAP) { KillTimer(h, T_PRECAP); PreCapture(GetForegroundWindow()); }
+        else if (w == T_PREFREE) { KillTimer(h, T_PREFREE); if (!g_minPend) PreCapDrop(); SnapPurge(); }   /* 预截图用完即释放，几 MB 的位图不常驻 */
         else if (w == T_SB) SbTick();
         else if (w == T_GEOM) {   /* one geometry update per burst of desktop / DPI / appbar messages */
             KillTimer(h, T_GEOM);
@@ -14004,23 +16674,37 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gForceHide || gHideTgt || gFsTgt || gFsHidden || gHideCur > 0.4f) ToggleHide();
         else { SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); Kick(); }
         return 0;
-    case WM_APP_MINANIM: {   /* complete the fly-in outside the WinEvent callback */
+    case WM_APP_MINANIM: {   /* commit the native minimize after the WinEvent callback returns */
         DWORD tick = g_minTick;
         HWND mw = g_minPend;
+        int idx = g_minIdx;  /* preserve the Dock item index before clearing the pending state */
         g_minPend = NULL; g_minIdx = -1; g_minTick = 0;
-        if (GetTickCount() - tick > 500 || g_animBusy || !cfg.minAnim || !mw || !IsWindow(mw)) {
+        if (GetTickCount() - tick > 700 || g_animBusy || !MinAnimActive() || !mw || !IsWindow(mw)) {
             if (g_anim && !g_animBusy) AnimFinish();
             if (mw && IsWindow(mw)) { g_selfMin = mw; g_selfMinTick = GetTickCount(); CommitMinimizeKeepPlacement(mw, g_minPlacementValid ? &g_minPlacement : NULL); }
             g_minPlacementValid = FALSE;
+            if (g_minPreSnapValid && g_minPreSnapWnd == mw) { SnapFree(&g_minPreSnap); g_minPreSnapValid = FALSE; g_minPreSnapWnd = NULL; }
             return 0;
         }
-        if (g_anim) FlyRun((float)(cfg.animSpeed < 200 ? 200 : cfg.animSpeed > 1000 ? 1000 : cfg.animSpeed));
+        if (g_minUseSnap && idx >= 0) {
+            RECT icon = { 0 };
+            IconScreenRect(idx, &icon);
+            if (SnapMinimize(mw, idx, &icon)) { g_minPlacementValid = FALSE; return 0; }
+            /* Protected/GPU-only windows may refuse PrintWindow. Keep the configured Genie mode
+               exclusive: commit a normal minimize rather than switching to the legacy compress animation. */
+        }
+        if (!g_minUseSnap && g_anim) FlyRun((float)(cfg.animSpeed < 200 ? 200 : cfg.animSpeed > 1000 ? 1000 : cfg.animSpeed));
         g_selfMin = mw; g_selfMinTick = GetTickCount();
         if (IsWindow(mw)) CommitMinimizeKeepPlacement(mw, g_minPlacementValid ? &g_minPlacement : NULL);
         g_minPlacementValid = FALSE;
         return 0;
     }
-    case WM_HOTKEY: ToggleHide(); return 0;
+    case WM_HOTKEY:
+        if (w == 2) {   /* small launchpad: the same chord opens and closes it */
+            if (g_lpWnd) PostMessageW(g_lpWnd, WM_LP_CLOSE, 0, 0);
+            else if (cfg.launchpad && cfg.lpSmall) ShowLaunchpad();
+        } else ToggleHide();
+        return 0;
     case WM_APP_TRASH: {
         WCHAR *list = (WCHAR *)l;
         if (list) {
@@ -14110,15 +16794,17 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (LOWORD(l) == WM_LBUTTONDBLCLK) ShowSettings(0);
         return 0;
     case WM_DESTROY:
-        LogEvent(L"shutdown", 0);
+        if (gAnimOn) { KillTimer(h, T_ANIM); gAnimOn = FALSE; timeEndPeriod(1); g_lastFrameTick = 0; }
+            LogEvent(L"shutdown", 0);
         SaveNow();
         GpbFree();
-        ClearTrayApps();
         if (g_quitEvt) SetEvent(g_quitEvt);
         SetMinHook(FALSE);
         SetupAppBar(FALSE, 0);
+        RestoreTaskbarState();
         RestoreWorkArea();
         if (g_hkReg) { UnregisterHotKey(h, 1); g_hkReg = FALSE; }
+        if (g_lpHkReg) { UnregisterHotKey(h, 2); g_lpHkReg = FALSE; }
         HookHotkey(FALSE);
         ClosePreview();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -14202,9 +16888,10 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
 
     InitPaths();
     LoadConfig();
+    SrchEngLoad();
     LogInit();
     LogEvent(L"startup", GetCurrentProcessId());
-    LogEvent(L"app-version-1.7.4", 0);
+    LogEvent(L"app-version-" APPVER, 0);
     LogEvent(L"windows-build", g_osBuild);
     LogEvent(L"display-dpi", (DWORD)g_dpi);
     LogEvent(L"display-width", (DWORD)GetSystemMetrics(SM_CXSCREEN));
@@ -14267,6 +16954,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     wc.lpfnWndProc = ScProc; wc.lpszClassName = L"MiniDockShortcut"; RegisterClassW(&wc);
     wc.lpfnWndProc = NoteProc; wc.lpszClassName = CLS_NOTE; wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); RegisterClassW(&wc);
     wc.lpfnWndProc = IcoProc; wc.lpszClassName = CLS_ICOD; RegisterClassW(&wc);
+    wc.lpfnWndProc = WebBrowserProc; wc.lpszClassName = L"MiniDockWebBrowser"; RegisterClassW(&wc);
     wc.hbrBackground = NULL;   /* animation token window; the real application HWND is animated directly */
     wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = CLS_ANIM; RegisterClassW(&wc);
 
@@ -14299,14 +16987,16 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     if (GetAutostart()) SetAutostart(TRUE);
     UpdateGeometry();
     ApplySettings();
-    ShowWindow(g_hwnd, SW_SHOWNA);
+    if (!cfg.sbOnly || !cfg.statusBar) ShowWindow(g_hwnd, SW_SHOWNA);
     UpdateGeometry();   /* register the app bar now that the window is visible (a hidden window is refused) */
-    UpdateFrost();
     RenderFrame();
     Kick();
+    SetTimer(g_hwnd, T_FROST, 120, NULL);   /* 磨砂/冻结背景延后到首帧之后，启动不再被截图+模糊阻塞 */
     SetTimer(g_hwnd, T_SCAN, 2000, NULL);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    EmptyWorkingSet(GetCurrentProcess());
     SetTimer(g_hwnd, T_FS, 250, NULL);   /* fullscreen / game watch: 4x per second is plenty */
-    SetTimer(g_hwnd, T_FROST, (UINT)(cfg.frostHold < 1 ? 1 : cfg.frostHold > 10 ? 10 : cfg.frostHold) * 1000, NULL);   /* user-adjustable backdrop refresh interval */
+    if (!EcoActive()) SetTimer(g_hwnd, T_FROST, (UINT)(cfg.frostHold < 1 ? 1 : cfg.frostHold > 10 ? 10 : cfg.frostHold) * 1000, NULL);   /* user-adjustable backdrop refresh interval */
     SetTimer(g_hwnd, T_SB, 250, NULL);       /* poll the foreground IME state, including Shift conversion toggles */
 
     MSG msg;

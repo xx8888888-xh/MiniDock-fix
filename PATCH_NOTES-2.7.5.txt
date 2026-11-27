@@ -1,0 +1,14 @@
+MiniDock 2.7.5 - Control Center upgrade
+
+Design locked:
+- Wi-Fi / Bluetooth in row 1, dark mode / location in row 2.
+- The four primary controls share identical dimensions and height.
+- Volume and brightness are separate full-width frosted cards.
+- Eight circular shortcuts are arranged in two rows of four.
+- The same control-center implementation is opened from the Dock and status bar.
+
+Implementation boundary:
+- Existing native popup lifecycle, entrance animation, backdrop and event loop are retained.
+- No WebView or .NET dependency.
+- Unsupported or version-sensitive controls use Windows Settings as a safe fallback.
+- Windows build and runtime verification remain required before release.
