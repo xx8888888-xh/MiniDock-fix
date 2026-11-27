@@ -42,6 +42,12 @@ jobs:
           -ladvapi32 -lpsapi -luxtheme -liphlpapi -lwlanapi -lbthprops -limm32 -lwtsapi32
           -lpowrprof -lmsimg32 -lwinmm -luiautomationcore
 
+      - name: Build tray probe
+        shell: cmd
+        run: >-
+          gcc -O1 -o MiniDock-tray-probe.exe tests\tray_probe.c
+          -lole32 -loleaut32 -luser32 -lgdi32 -lshell32 -lcomctl32 -luiautomationcore
+
       - name: Checksums
         shell: cmd
         run: |
@@ -79,3 +85,4 @@ jobs:
           files: |
             MiniDock.exe
             MiniDock-tray-test.exe
+            MiniDock-tray-probe.exe
