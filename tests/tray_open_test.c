@@ -7,8 +7,8 @@
  *   3. the hidden-icons flyout actually opens,
  *   4. no mouse click is injected and the cursor is not teleported,
  *   5. no Windows key is left pressed,
- *   6. a taskbar hidden by MiniDock itself is revealed for the gesture and hidden again
- *      afterwards, while a visible taskbar keeps the user's setting.
+ *   6. a taskbar hidden by MiniDock itself is revealed for the gesture and put back
+ *      automatically about 15 s later, while a visible taskbar keeps the user's setting.
  *
  * Build (MinGW-w64, console):
  *   gcc -O1 -o MiniDock-tray-test.exe tests/tray_open_test.c modules/battery_health/battery_health.c \
@@ -92,19 +92,19 @@ int main(void) {
 
     Check(WaitFlyout(TRUE, 6000), "the hidden-icons flyout opens");
     printf("injected clicks seen: %ld\n", (long)g_injectedClicks);
-    Check(g_injectedClicks == 0, "no mouse click is injected anywhere on screen");
-    Check(!(GetAsyncKeyState(VK_LWIN) & 0x8000), "the Windows key is not left pressed");
+    Check(g_injectedClicks == 0, "no mouse click is injected anywhere on screen");    Check(!(GetAsyncKeyState(VK_LWIN) & 0x8000), "the Windows key is not left pressed");
 
     if (st && !visibleBefore) {
         Check(IsWindowVisible(st) != FALSE, "a taskbar MiniDock hid is revealed for the gesture");
-        TraySendKey(VK_ESCAPE);
+        if (TrayFlyoutOpen()) TraySendKey(VK_ESCAPE);
+        DWORD t2 = GetTickCount();
         BOOL restored = FALSE;
-        DWORD end = GetTickCount() + 4000;
-        while (GetTickCount() < end) {
+        while (GetTickCount() - t2 < 22000) {
             PumpWait(100);
             if (!IsWindowVisible(st)) { restored = TRUE; break; }
         }
-        Check(restored, "the hidden taskbar is hidden again once the flyout closes");
+        printf("taskbar hidden again after %lu ms\n", (unsigned long)(GetTickCount() - t2));
+        Check(restored, "the revealed taskbar goes back on its own (about 15 s)");
     } else if (st) {
         Check(IsWindowVisible(st) != FALSE, "a visible taskbar keeps the user's setting");
         if (TrayFlyoutOpen()) TraySendKey(VK_ESCAPE);
