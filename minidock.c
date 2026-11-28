@@ -10572,120 +10572,45 @@ static void ShowNotifyList(void) {
     HeapFree(GetProcessHeap(), 0, u);
 }
 
-/* ---- system tray: open the Windows notification area (overflow), Win+B as a reliable fallback ---- */
-/* the overflow flyout is an XAML island on Windows 11 and a classic window on Windows 10 */
-static BOOL TrayFlyoutOpen(void) {
-    static const WCHAR *cls[] = { L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow" };
-    for (int i = 0; i < 2; i++) {
-        HWND h = FindWindowW(cls[i], NULL);
-        if (h && IsWindowVisible(h)) return TRUE;
-    }
-    return FALSE;
-}
-/* Release every key this gesture may have pressed, on every exit path: a half-delivered Win+B used
-   to leave the Windows key logically down and made the whole desktop behave as if Ctrl/Alt was held. */
-static void TrayKeyUpAll(void) {
-    INPUT in[3];
-    ZeroMemory(in, sizeof in);
-    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_LWIN; in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = (WORD)'B'; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = VK_RETURN; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(3, in, sizeof(INPUT));
-}
-
-/* Win+B through SendInput, which reports whether the shell accepted the stroke. keybd_event cannot
-   report a UIPI rejection (elevated foreground window), and the old code then sent Enter blindly into
-   whatever window happened to hold the focus. */
-static BOOL TraySendWinB(void) {
-    INPUT in[4];
-    ZeroMemory(in, sizeof in);
-    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_LWIN; in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = (WORD)'B';
-    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = (WORD)'B'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_LWIN; in[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-    if (SendInput(4, in, sizeof(INPUT)) != 4) { TrayKeyUpAll(); return FALSE; }
-    return TRUE;
-}
-static BOOL TraySendKey(WORD vk) {
-    INPUT in[2];
-    ZeroMemory(in, sizeof in);
-    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk;
-    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = vk; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    return SendInput(2, in, sizeof(INPUT)) == 2;
-}
+/* ---- system tray button: bring the taskbar back for a while, and nothing else ---- */
+/* The element-picking mechanism is gone. The old code hunted for shell elements (the overflow
+   chevron, the notification area, tray buttons), then selected or clicked them. Now the button only
+   reveals the taskbar and MiniDock hides it again on its own: no element is searched, focused,
+   selected or clicked, and no key or mouse event is injected, so nothing else can be activated. */
 
 #ifndef TRAY_RESTORE_MS
 #define TRAY_RESTORE_MS 15000   /* the revealed taskbar goes back after this long */
 #endif
 
-/* While the tray panel is being opened (and for a moment after it), MiniDock must not hide the
-   taskbar it deliberately shows: the scan tick would otherwise hide it again mid-gesture, which is
-   why Win+B used to find nothing and the old code fell through to a blind click. */
+/* While the taskbar is revealed MiniDock must not hide it again: the scan tick would otherwise put
+   it away ~400 ms later. */
 static DWORD g_trayPeekDeadline;
 static BOOL TrayPeekActive(void) {
     return g_trayPeekDeadline && (LONG)(GetTickCount() - g_trayPeekDeadline) < 0;
 }
 
-/* The taskbar was hidden by our own "permanently hide" setting: show it only for the panel and put
-   it back about 15 s later, so MiniDock never leaves the user's taskbar changed. */
-static DWORD WINAPI TrayRestoreTaskbarWork(LPVOID p) {
-    HWND st = (HWND)p;
-    Sleep(TRAY_RESTORE_MS);
-    g_trayPeekDeadline = 0;
-    if (IsWindow(st) && cfg.taskHide == 2) ShowWindow(st, SW_HIDE);
-    return 0;
-}
 static volatile LONG g_trayOpenBusy;
 
-/* The whole gesture runs on a worker thread. The dock's message loop must keep answering while the
-   shell is busy: the old implementation ran on the UI thread, sent synchronous cross-process messages
-   to the notification-area toolbar (no timeout, so a stalled Explorer froze the dock with it) and then
-   slept 550 ms in the click handler. */
-/* Win+B focuses the notification area, Enter opens it. Nothing is ever clicked: the cursor is not
-   moved and no mouse event is injected, so no stray element can be activated. The shell needs a
-   moment between the two keys, which is exactly what the old 200 ms version got wrong. */
-static BOOL TrayOpenByKeys(void) {
-    for (int attempt = 0; attempt < 2 && !TrayFlyoutOpen(); attempt++) {
-        if (!TraySendWinB()) return FALSE;   /* UIPI refused the stroke: never send Enter blindly */
-        for (int i = 0; i < 25 && !TrayFlyoutOpen(); i++) Sleep(20);   /* up to 500 ms */
-        if (TrayFlyoutOpen()) break;
-        TraySendKey(VK_RETURN);
-        for (int i = 0; i < 50 && !TrayFlyoutOpen(); i++) Sleep(20);   /* up to 1 s */
-        if (!TrayFlyoutOpen()) Sleep(150);
-    }
-    return TrayFlyoutOpen();
-}
-
-static DWORD WINAPI TrayOpenWork(LPVOID p) {
+/* Off the UI thread: ShowWindow on the shell's window must never be able to stall the dock's message
+   loop. Reveal the taskbar, wait out the deadline, hide it again — nothing else is touched. */
+static DWORD WINAPI TrayPeekWork(LPVOID p) {
     (void)p;
     HWND st = FindWindowW(L"Shell_TrayWnd", NULL);
-    BOOL shownByUs = FALSE;
-    if (st && cfg.taskHide == 2) {
-        /* Win+B cannot reach a hidden taskbar; reveal it without stealing focus, tell the scan tick
-           to leave it alone, and put it back later. */
+    if (st && IsWindow(st) && !IsWindowVisible(st)) {
         g_trayPeekDeadline = GetTickCount() + TRAY_RESTORE_MS;
-        ShowWindow(st, SW_SHOWNA);
-        shownByUs = TRUE;
-        Sleep(120);
-    }
-    BOOL opened = st && TrayOpenByKeys();
-    TrayKeyUpAll();
-    if (shownByUs && IsWindow(st)) {
-        HANDLE t = CreateThread(NULL, 0, TrayRestoreTaskbarWork, (LPVOID)st, 0, NULL);
-        if (t) CloseHandle(t);
-        else if (!opened) ShowWindow(st, SW_HIDE);   /* no watchdog: do not leave the taskbar changed */
+        ShowWindow(st, SW_SHOWNA);      /* reveal only: no activation, no focus, no interaction */
+        while (TrayPeekActive()) Sleep(100);
+        g_trayPeekDeadline = 0;
+        if (IsWindow(st)) ShowWindow(st, SW_HIDE);
     }
     InterlockedExchange(&g_trayOpenBusy, 0);
     return 0;
 }
 
 static void TrayOpen(void) {
-    /* An open flyout must not be "opened" again: re-running the gesture activated the first hidden
-       icon and launched a random app. Repeated dock clicks are ignored while one gesture is running
-       instead of stacking injected key sequences. */
-    if (TrayFlyoutOpen()) return;
+    /* One reveal at a time: further clicks are ignored instead of restarting the countdown. */
     if (InterlockedCompareExchange(&g_trayOpenBusy, 1, 0) != 0) return;
-    HANDLE t = CreateThread(NULL, 0, TrayOpenWork, NULL, 0, NULL);
+    HANDLE t = CreateThread(NULL, 0, TrayPeekWork, NULL, 0, NULL);
     if (t) CloseHandle(t);
     else InterlockedExchange(&g_trayOpenBusy, 0);
 }
