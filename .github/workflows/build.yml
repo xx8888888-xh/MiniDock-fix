@@ -97,15 +97,14 @@ jobs:
           body: |
             MiniDock 2.7.5 source with a fix for the dock / status-bar system-tray button.
 
-            - TrayOpen() no longer blocks the dock UI thread on cross-process SendMessage
-              to the notification-area toolbar (that call has no timeout, so a busy
-              Explorer froze the dock and the desktop with it).
-            - It no longer forces the taskbar visible with SW_SHOW.
-            - It no longer teleports the cursor and injects a click at the classic
-              Toolbar32 chevron.
-            - It opens the flyout through UI Automation first, falls back to Win+B, and
-              always releases the keys it presses.
-            - MiniDock-tray-test.exe exercises the real path on a live desktop.
+            - The system-tray button no longer looks for, focuses, selects or clicks any
+              shell element. The element-picking mechanism is removed entirely.
+            - It only reveals the taskbar (ShowWindow SW_SHOWNA, without activation) and
+              hides it again on its own after about 15 s.
+            - No injected key or mouse events on this path, no cross-process SendMessage,
+              so nothing else on the desktop can be activated.
+            - MiniDock-tray-test.exe exercises the real path on a live desktop and asserts
+              zero injected input plus the reveal/auto-hide timing.
 
             Binaries are packed with UPX (--best --lzma).
           files: |
