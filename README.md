@@ -25,18 +25,19 @@ MIT) with a fix for the **system tray button** in the status bar / dock widget.
 
 ## The fix
 
-`TrayOpen()` now only starts a worker thread (`TrayOpenWork`) with a re-entrancy guard, so the
-dock's message loop is never blocked and repeated clicks cannot stack gestures.
+The element-picking mechanism is removed completely. There is no UIA lookup, no chevron search, no
+focus change, no selection and no click of any shell element any more — the button does exactly two
+things: reveal the taskbar, and hide it again about 15 s later.
 
-* The flyout is opened with keys only — `SendInput` Win+B, a bounded wait, then Enter, with one
-  retry. **Nothing is ever clicked**: the cursor is not moved and no mouse event is injected, so a
-  stale toolbar rect can no longer activate whatever sits under those pixels.
-* If UIPI refuses the stroke the Enter is never sent blindly, and `TrayKeyUpAll()` runs on every
-  exit path.
-* The taskbar is only revealed when MiniDock itself hid it (`taskHide == 2`) and, because it was
-  hidden on purpose, it is put back automatically about 15 s after the panel was opened
-  (`TRAY_RESTORE_MS`).
-* No cross-process `SendMessage` at all, and no UIA click.
+* `TrayOpen()` only starts a worker thread (`TrayPeekWork`) with a re-entrancy guard, so the dock's
+  message loop is never blocked and repeated clicks cannot stack reveals.
+* The worker calls `ShowWindow(Shell_TrayWnd, SW_SHOWNA)` — revealed without activation — arms
+  `TRAY_RESTORE_MS` (15 s) and hides it again when the countdown ends. Nothing else is touched.
+* A taskbar that is already visible is left alone; the button never changes the user's setting.
+* The scan tick respects `TrayPeekActive()`, so MiniDock does not hide the taskbar it just revealed
+  (~400 ms tick) before the countdown finishes.
+* No `SendInput`, `keybd_event`, `mouse_event`, `SetCursorPos` or cross-process `SendMessage` on this
+  path at all, so no stray icon, window or app can be activated.
 
 ## Measured on the target machine (Windows 10 22H2, taskbar permanently hidden)
 
@@ -44,8 +45,9 @@ dock's message loop is never blocked and repeated clicks cannot stack gestures.
 * UIA exposes no chevron button and only 16 taskbar buttons;
 * `SendMessage(ToolbarWindow32, TB_GETITEMRECT)` returns nothing cross-process (the old fallback
   could not work and could write into Explorer's address space);
-* Win+B needs ~500 ms before Enter — the old 200 ms gap failed and fell through to the click.
-  With the longer, still bounded wait the flyout opens.
+* Even a keyboard-only hand-off (Win+B, then Enter) still selects an element in the notification
+  area before opening anything, which is why the whole selection step was dropped: revealing the
+  taskbar for 15 s is predictable and cannot activate anything.
 
 ## Build and test
 
@@ -54,8 +56,9 @@ target machine has no local toolchain. Both binaries are published as release as
 
 * `MiniDock.exe` — the fixed application;
 * `MiniDock-tray-test.exe` — an on-machine regression test that drives the real `TrayOpen()`
-  and asserts: immediate return, no stacked gestures, the flyout opens, the cursor never moves,
-  no Windows key left pressed, taskbar visibility unchanged.
+  and asserts: immediate return, no stacked reveals, the hidden taskbar is revealed and hides
+  itself again ~15 s later, an already visible taskbar is left alone, **zero injected mouse or
+  keyboard events**, the cursor never moves and no Windows key is left pressed.
 
 ```bat
 build.bat          :: MiniDock.exe
