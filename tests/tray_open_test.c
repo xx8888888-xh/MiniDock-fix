@@ -31,13 +31,14 @@ static void Check(BOOL ok, const char *label) {
 }
 
 /* Any input the old code injected shows up here as an injected event. */
-static volatile LONG g_injectedMouse, g_injectedKeys;
+static volatile LONG g_injectedMouse, g_injectedKeys, g_userMoves;
 static HHOOK g_mouseHook, g_keyHook;
 
 static LRESULT CALLBACK LlMouseProc(int code, WPARAM w, LPARAM l) {
     if (code == HC_ACTION) {
         MSLLHOOKSTRUCT *m = (MSLLHOOKSTRUCT *)l;
         if (m->flags & LLMHF_INJECTED) InterlockedIncrement(&g_injectedMouse);
+        else if (w == WM_MOUSEMOVE) InterlockedIncrement(&g_userMoves);   /* the human at the keyboard */
     }
     return CallNextHookEx(g_mouseHook, code, w, l);
 }
@@ -133,7 +134,12 @@ int main(void) {
 
     POINT curAfter;
     GetCursorPos(&curAfter);
-    Check(SamePoint(curBefore, curAfter), "the cursor is not moved");
+    /* Only meaningful when nobody touched the mouse during the run: a real hand moving the pointer
+       is not a bug. Injected events are already counted above. */
+    if (g_userMoves == 0)
+        Check(SamePoint(curBefore, curAfter), "the cursor is not moved");
+    else
+        printf("[skip] the cursor check: %ld real mouse move(s) happened during the run\n", (long)g_userMoves);
     Check(!(GetAsyncKeyState(VK_LWIN) & 0x8000), "the Windows key is not left pressed");
 
     if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
